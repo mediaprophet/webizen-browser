@@ -13,3 +13,4 @@
 *.q42
 *.tmp
 workers/*/target/
+dist/

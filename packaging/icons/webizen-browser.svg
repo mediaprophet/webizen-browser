@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#070c16"/>
+      <stop offset="100%" stop-color="#132240"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#7c3aed"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="56" fill="url(#bg)"/>
+  <circle cx="128" cy="128" r="76" fill="none" stroke="url(#ring)" stroke-width="10"/>
+  <ellipse cx="128" cy="128" rx="76" ry="30" fill="none" stroke="#38bdf8" stroke-width="6" transform="rotate(-24 128 128)"/>
+  <ellipse cx="128" cy="128" rx="76" ry="30" fill="none" stroke="#a78bfa" stroke-width="6" transform="rotate(24 128 128)"/>
+  <circle cx="128" cy="128" r="18" fill="#38bdf8"/>
+</svg>

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Webizen Browser
+GenericName=Dual-Stack Native Web & 3D World Browser
+Comment=Clean-room Chora 2D Web and QualiaDB/Webizen 3D Worlds on Aether + Etalon GPU
+Exec=/usr/bin/webizen-browser %U
+Icon=webizen-browser
+Terminal=false
+Categories=Network;WebBrowser;Graphics;3DGraphics;
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;x-scheme-handler/qualia;
+StartupNotify=true
+StartupWMClass=webizen-browser

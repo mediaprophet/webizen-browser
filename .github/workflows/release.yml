@@ -1,0 +1,164 @@
+name: Release Desktop Installers
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (e.g. 0.1.0-dev)"
+        required: false
+        default: "0.1.0-dev"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.os_label }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            os_label: linux-amd64
+            platform: linux
+            arch: amd64
+          - runner: macos-14
+            os_label: macos-arm64
+            platform: macos
+            arch: arm64
+          - runner: macos-13
+            os_label: macos-x86_64
+            platform: macos
+            arch: x86_64
+          - runner: windows-latest
+            os_label: windows-x64
+            platform: windows
+            arch: x64
+
+    steps:
+      - name: Determine release version
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            RAW_TAG="${GITHUB_REF_NAME}"
+            VER="${RAW_TAG#v}"
+          else
+            VER="${{ github.event.inputs.version || '0.1.0-dev' }}"
+            RAW_TAG="v${VER}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout webizen-browser
+        uses: actions/checkout@v4
+        with:
+          path: workspace/webizen-browser
+
+      - name: Checkout sibling ecosystem repositories
+        shell: bash
+        env:
+          CLONE_TOKEN: ${{ secrets.SIBLING_REPO_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd workspace
+          clone_repo() {
+            local name="$1"
+            local branch="$2"
+            local fallback="${3:-}"
+            echo "==> Cloning mediaprophet/${name} (${branch})..."
+            if ! git clone --depth 1 --branch "${branch}" "https://x-access-token:${CLONE_TOKEN}@github.com/mediaprophet/${name}.git" "${name}"; then
+              if [[ -n "${fallback}" ]]; then
+                echo "==> Falling back to mediaprophet/${name} (${fallback})..."
+                git clone --depth 1 --branch "${fallback}" "https://x-access-token:${CLONE_TOKEN}@github.com/mediaprophet/${name}.git" "${name}"
+              else
+                return 1
+              fi
+            fi
+          }
+          clone_repo Aether wp5-aether-chrome-polish main
+          clone_repo chora wp1-chora-engine-parity clean-room-main
+          clone_repo etalon 0.0.41.6
+          clone_repo qualiaDB 0.0.41.6
+          clone_repo qap-compiler main
+          clone_repo hypermedia-production 0.0.41.6
+          clone_repo webizen-website 0.0.41.6
+
+      - name: Install Rust toolchain (nightly for 2024 / 1.99 features)
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install Linux system libraries
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake build-essential clang libclang-dev \
+            libfontconfig1-dev libfreetype6-dev libx11-dev libxkbcommon-dev \
+            libwayland-dev libvulkan-dev libssl-dev dpkg
+
+      - name: Install Windows NSIS
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          choco install -y nsis
+
+      - name: Build Linux installers (.deb + .tar.gz)
+        if: matrix.platform == 'linux'
+        shell: bash
+        working-directory: workspace/webizen-browser
+        run: |
+          chmod +x packaging/linux/build-linux-packages.sh
+          ./packaging/linux/build-linux-packages.sh "${{ steps.meta.outputs.version }}" "${{ matrix.arch }}"
+
+      - name: Build macOS installers (.dmg + .zip)
+        if: matrix.platform == 'macos'
+        shell: bash
+        working-directory: workspace/webizen-browser
+        run: |
+          chmod +x packaging/macos/build-macos-dmg.sh
+          ./packaging/macos/build-macos-dmg.sh "${{ steps.meta.outputs.version }}" "${{ matrix.arch }}"
+
+      - name: Build Windows installers (NSIS setup.exe + portable .zip)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        working-directory: workspace/webizen-browser
+        run: |
+          & .\packaging\windows\build-windows-installer.ps1 -Version "${{ steps.meta.outputs.version }}"
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: webizen-browser-${{ matrix.os_label }}
+          path: |
+            workspace/webizen-browser/dist/*.deb
+            workspace/webizen-browser/dist/*.tar.gz
+            workspace/webizen-browser/dist/*.dmg
+            workspace/webizen-browser/dist/*.zip
+            workspace/webizen-browser/dist/*setup.exe
+            workspace/webizen-browser/dist/SHA256SUMS-*.txt
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ contains(github.ref_name, '-dev') || contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') }}
+          generate_release_notes: true
+          files: release-assets/*
