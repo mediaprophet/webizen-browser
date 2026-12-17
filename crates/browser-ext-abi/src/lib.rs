@@ -10,6 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use browser_core::{TabId, TabKind};
+pub use qap_format_core::{QecpKeypair, QecpPublicKey};
+use qap_format_core::{QapContainerReader, QapContainerWriter, QapEntrySectionKind};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -24,6 +26,8 @@ pub enum ExtHostError {
     NotStaged(String),
     #[error("extension '{0}' failed QECP signature verification")]
     UnverifiedSignature(String),
+    #[error("invalid .qap container: {0}")]
+    InvalidQapContainer(String),
     #[error("capability '{0:?}' was not explicitly granted by the natural person")]
     CapabilityDenied(CapabilityScope),
     #[error("no previous version available to roll back for '{0}'")]
@@ -200,6 +204,38 @@ impl ExtensionHostRegistry {
         Ok(restored_version)
     }
 
+    /// Parses a binary `.qap` (`QAP\0` v1) container, cryptographically verifies its hybrid
+    /// QECP (`Ed25519 + ML-DSA-87`) signature fail-closed, extracts `manifest/extension.json`,
+    /// and stages the module in quarantine (`collect != activate`).
+    pub fn stage_signed_qap_bytes(
+        &mut self,
+        qap_bytes: &[u8],
+        trusted_key: Option<&QecpPublicKey>,
+    ) -> Result<ExtensionModuleManifest, ExtHostError> {
+        let reader = QapContainerReader::parse(qap_bytes)
+            .map_err(ExtHostError::InvalidQapContainer)?;
+        if let Some(key) = trusted_key {
+            reader
+                .verify_qecp_with_trusted_key(key)
+                .map_err(ExtHostError::UnverifiedSignature)?;
+        } else {
+            reader
+                .verify_qecp_signature()
+                .map_err(ExtHostError::UnverifiedSignature)?;
+        }
+
+        let manifest_bytes = reader
+            .entry_slice("manifest/extension.json")
+            .ok_or_else(|| {
+                ExtHostError::InvalidQapContainer("missing manifest/extension.json".to_string())
+            })?;
+        let mut manifest: ExtensionModuleManifest = serde_json::from_slice(manifest_bytes)
+            .map_err(|e| ExtHostError::InvalidQapContainer(format!("manifest parse error: {e}")))?;
+        manifest.qecp_verified = true;
+        self.stage_module(manifest.clone())?;
+        Ok(manifest)
+    }
+
     pub fn active_modules(&self) -> Vec<&ManagedExtensionRecord> {
         self.modules
             .values()
@@ -217,6 +253,28 @@ impl ExtensionHostRegistry {
     pub fn all_records(&self) -> Vec<&ManagedExtensionRecord> {
         self.modules.values().collect()
     }
+}
+
+/// Builds and QECP-signs (`Ed25519 + ML-DSA-87`) a binary `.qap` extension package.
+pub fn build_signed_extension_qap(
+    manifest: &ExtensionModuleManifest,
+    vibe_source: &str,
+    keypair: &QecpKeypair,
+    signer_did: &str,
+) -> Result<Vec<u8>, String> {
+    let mut writer = QapContainerWriter::new(0);
+    let manifest_json = serde_json::to_vec_pretty(manifest).map_err(|e| e.to_string())?;
+    writer.add_entry(
+        "manifest/extension.json",
+        QapEntrySectionKind::YamlLdQ42Manifest,
+        manifest_json,
+    );
+    writer.add_entry(
+        &manifest.vibe_entrypoint,
+        QapEntrySectionKind::VibeScriptModule,
+        vibe_source.as_bytes().to_vec(),
+    );
+    writer.sign_and_seal(keypair, signer_did)
 }
 
 #[cfg(test)]
@@ -275,5 +333,61 @@ mod tests {
             .rollback_module("org.webizen.personalisation.starter")
             .expect("rollback");
         assert_eq!(restored, "0.1.0");
+    }
+
+    #[test]
+    fn verifies_real_qecp_ed25519_mldsa87_signed_qap_upgrade_tamper_rejection_and_rollback() {
+        let author_keys = QecpKeypair::generate().expect("generate Ed25519 + ML-DSA-87 keypair");
+        let trusted_pub = author_keys.public_key();
+        let signer_did = "did:qi:natural-person-extension-author";
+
+        let qap_v1 = build_signed_extension_qap(
+            &sample_manifest("1.0.0", false),
+            "let lens = \"epistemic-v1\";\n",
+            &author_keys,
+            signer_did,
+        )
+        .expect("seal v1 .qap");
+
+        let qap_v2 = build_signed_extension_qap(
+            &sample_manifest("2.0.0", false),
+            "let lens = \"epistemic-v2\";\n",
+            &author_keys,
+            signer_did,
+        )
+        .expect("seal v2 .qap");
+
+        // Tampering any payload byte inside the .qap must fail closed on QECP verification
+        let mut tampered = qap_v1.clone();
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 0xFF;
+
+        let mut reg = ExtensionHostRegistry::new();
+        assert!(reg.stage_signed_qap_bytes(&tampered, Some(&trusted_pub)).is_err());
+
+        // Stage v1 into quarantine (`collect != activate`): active list remains empty until approved
+        let staged_v1 = reg
+            .stage_signed_qap_bytes(&qap_v1, Some(&trusted_pub))
+            .expect("verify & stage v1 .qap");
+        assert!(staged_v1.qecp_verified);
+        assert!(reg.active_modules().is_empty(), "collect != activate");
+
+        let caps = BTreeSet::from([CapabilityScope::ReadPersonalPreferences]);
+        reg.activate_module(&staged_v1.module_id, caps.clone())
+            .expect("activate v1");
+        assert_eq!(reg.active_modules()[0].manifest.version, "1.0.0");
+
+        // Live hot-upgrade to QECP-signed v2
+        let staged_v2 = reg
+            .stage_signed_qap_bytes(&qap_v2, Some(&trusted_pub))
+            .expect("verify & stage v2 .qap");
+        reg.activate_module(&staged_v2.module_id, caps)
+            .expect("activate v2");
+        assert_eq!(reg.active_modules()[0].manifest.version, "2.0.0");
+
+        // Deterministic rollback to v1.0.0
+        let restored = reg.rollback_module(&staged_v2.module_id).expect("rollback");
+        assert_eq!(restored, "1.0.0");
+        assert_eq!(reg.active_modules()[0].manifest.version, "1.0.0");
     }
 }

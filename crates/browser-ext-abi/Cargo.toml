@@ -10,6 +10,7 @@ description = "Versioned, fail-closed .qap / VibeScript host extension ABI for e
 
 [dependencies]
 browser-core.workspace = true
+qap-format-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -11,5 +11,8 @@ description = "Local-first Social-Web host (NaturalAgent identity, Solid LDP vau
 [dependencies]
 browser-core.workspace = true
 browser-ext-abi.workspace = true
+qualia-peer.workspace = true
+qualia-solid-bridge.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true

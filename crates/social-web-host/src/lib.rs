@@ -79,6 +79,103 @@ impl SocialWebHost {
         self.annotations.push(annotation);
     }
 
+    /// Ensures the Who-Plane identifier (`did:qi:...`) never leaks into Handle-Plane Solid LDP
+    /// resources or public HTTP Turtle documents.
+    pub fn assert_no_who_plane_leak(&self, payload: &str) -> Result<(), String> {
+        if payload.contains(&self.identity.natural_agent_did) || payload.contains("did:qi:") {
+            return Err("Who-Plane (did:qi) identifier must never leak into Handle-Plane Solid payload".to_string());
+        }
+        Ok(())
+    }
+
+    /// Serializes a [`SemanticAnnotation`] into W3C Web Annotation Turtle using only the
+    /// public Handle-Plane WebID (never the Who-Plane `did:qi`).
+    pub fn annotation_to_turtle(&self, ann: &SemanticAnnotation) -> Result<String, String> {
+        let creator_webid = self
+            .identity
+            .solid_webid
+            .as_deref()
+            .unwrap_or("https://example.invalid/profile/card#me");
+        let scope_iri = match ann.scope {
+            RelationshipScope::PrivateSanctuary => "qualia:PrivateSanctuary",
+            RelationshipScope::FamilyAndTrusted => "qualia:FamilyAndTrusted",
+            RelationshipScope::CooperativeGroup => "qualia:CooperativeGroup",
+            RelationshipScope::PublicCommons => "qualia:PublicCommons",
+        };
+        let escaped_note = ann.note.replace('\\', "\\\\").replace('"', "\\\"");
+        let ttl = format!(
+            "@prefix oa: <http://www.w3.org/ns/oa#> .\n\
+             @prefix dcterms: <http://purl.org/dc/terms/> .\n\
+             @prefix qualia: <https://webizen.au/vocab/social#> .\n\n\
+             <#annotation> a oa:Annotation ;\n\
+                 dcterms:creator <{creator_webid}> ;\n\
+                 oa:hasTarget <{}> ;\n\
+                 oa:bodyValue \"{escaped_note}\" ;\n\
+                 qualia:relationshipScope {scope_iri} .\n",
+            ann.target_uri
+        );
+        self.assert_no_who_plane_leak(&ttl)?;
+        Ok(ttl)
+    }
+
+    /// Emits a Solid Web Access Control (WAC) `.acl` policy matching `scope`.
+    pub fn wac_acl_for_scope(&self, resource_name: &str, scope: RelationshipScope) -> String {
+        let owner_webid = self
+            .identity
+            .solid_webid
+            .as_deref()
+            .unwrap_or("https://example.invalid/profile/card#me");
+        let public_clause = match scope {
+            RelationshipScope::PublicCommons => {
+                "\n<#public> a acl:Authorization ;\n    acl:agentClass foaf:Agent ;\n    acl:accessTo <./"
+                    .to_string()
+                    + resource_name
+                    + "> ;\n    acl:mode acl:Read .\n"
+            }
+            _ => String::new(),
+        };
+        format!(
+            "@prefix acl: <http://www.w3.org/ns/auth/acl#> .\n\
+             @prefix foaf: <http://xmlns.com/foaf/0.1/> .\n\n\
+             <#owner> a acl:Authorization ;\n\
+                 acl:agent <{owner_webid}> ;\n\
+                 acl:accessTo <./{resource_name}> ;\n\
+                 acl:mode acl:Read, acl:Write, acl:Control .\n{public_clause}"
+        )
+    }
+
+    /// Writes a relationship-scoped annotation + WAC `.acl` to a local [`qualia_solid_bridge::PodStore`]
+    /// and verifies RDF-to-`NQuin` ingestion through `qualia_solid_bridge::turtle_to_quins`.
+    pub fn sync_annotation_to_local_pod(
+        &self,
+        pod: &qualia_solid_bridge::PodStore,
+        slug: &str,
+        ann: &SemanticAnnotation,
+    ) -> Result<usize, String> {
+        let ttl = self.annotation_to_turtle(ann)?;
+        let res_path = format!("/annotations/{slug}.ttl");
+        let acl_path = format!("/annotations/{slug}.ttl.acl");
+        let acl = self.wac_acl_for_scope(&format!("{slug}.ttl"), ann.scope);
+        pod.write_bytes(&res_path, ttl.as_bytes())
+            .map_err(|e| format!("pod write {res_path}: {e}"))?;
+        pod.write_bytes(&acl_path, acl.as_bytes())
+            .map_err(|e| format!("pod write {acl_path}: {e}"))?;
+        let quins = qualia_solid_bridge::turtle_to_quins(&ttl);
+        Ok(quins.len())
+    }
+
+    /// Executes a live protected QDNF peer exchange via [`qualia_peer::PeerHost`] and marks
+    /// `identity.qdnf_peer_ready = true` on verified round-trip.
+    pub fn sync_qdnf_peer_presence(&mut self, payload: &[u8]) -> Result<usize, String> {
+        let host = qualia_peer::PeerHost::new(qualia_peer::CELL_BYTES_DEFAULT)
+            .map_err(|e| format!("QDNF PeerHost init failed: {e:?}"))?;
+        let exchanged = host
+            .exchange_protected(payload)
+            .map_err(|e| format!("QDNF peer exchange failed: {e:?}"))?;
+        self.identity.qdnf_peer_ready = exchanged > 0;
+        Ok(exchanged)
+    }
+
     pub fn starter_qap_manifest() -> ExtensionModuleManifest {
         ExtensionModuleManifest {
             module_id: "org.webizen.socialweb.starter".to_string(),
@@ -144,5 +241,60 @@ mod tests {
         });
         assert!(host.identity.solid_pod_connected);
         assert_eq!(host.annotations.len(), 1);
+    }
+
+    #[test]
+    fn syncs_annotations_via_solid_ldp_pod_with_wac_and_qdnf_peer_without_who_plane_leak() {
+        let mut host = SocialWebHost::new();
+        host.connect_solid_pod("https://pod.civics.au/alice/profile/card#me".to_string());
+
+        let ann = SemanticAnnotation {
+            target_uri: "qualia://chora/universe".to_string(),
+            target_kind: TabKind::World3D,
+            semantic_entity_id: Some(42),
+            note: "Commons stewardship note".to_string(),
+            scope: RelationshipScope::PublicCommons,
+        };
+        host.add_annotation(ann.clone());
+
+        // Verify local Solid LDP PodStore + WAC .acl + NQuin translation
+        let tmp_pod = std::env::temp_dir().join("webizen-wp7-solid-pod-test");
+        let _ = std::fs::remove_dir_all(&tmp_pod);
+        let pod = qualia_solid_bridge::PodStore::new(&tmp_pod);
+        pod.ensure_defaults("http://127.0.0.1:8080")
+            .expect("init pod defaults");
+
+        let quin_count = host
+            .sync_annotation_to_local_pod(&pod, "commons-note-1", &ann)
+            .expect("sync annotation to Solid pod");
+        assert!(quin_count > 0, "Turtle annotation must translate into NQuins");
+
+        let stored_ttl = String::from_utf8(
+            pod.read_bytes("/annotations/commons-note-1.ttl")
+                .expect("read stored turtle"),
+        )
+        .expect("utf8");
+        assert!(stored_ttl.contains("Commons stewardship note"));
+        assert!(
+            !stored_ttl.contains("did:qi:"),
+            "Who-Plane DID must never leak into Handle-Plane Solid resource"
+        );
+
+        let stored_acl = String::from_utf8(
+            pod.read_bytes("/annotations/commons-note-1.ttl.acl")
+                .expect("read stored WAC acl"),
+        )
+        .expect("utf8");
+        assert!(stored_acl.contains("acl:Authorization"));
+        assert!(stored_acl.contains("foaf:Agent"));
+
+        // Verify live QDNF peer protected exchange via qualia-peer
+        let exchanged = host
+            .sync_qdnf_peer_presence(b"webizen-3d-presence-ping")
+            .expect("QDNF protected peer exchange");
+        assert!(exchanged >= 24);
+        assert!(host.identity.qdnf_peer_ready);
+
+        let _ = std::fs::remove_dir_all(&tmp_pod);
     }
 }

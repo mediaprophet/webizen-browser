@@ -46,6 +46,7 @@ vibescript-abi = { path = "../qualiaDB/crates/vibescript-abi" }
 vibe = { path = "../qualiaDB/crates/vibe" }
 work-graph = { path = "../qualiaDB/crates/work-graph" }
 qualia-peer = { path = "../qualiaDB/crates/qualia-peer" }
+qualia-solid-bridge = { path = "../qualiaDB/crates/qualia-solid-bridge" }
 
 # Aether native GUI toolkit (local working tree, 0 MPL-2.0)
 aether = { path = "../Aether/packages/aether", features = ["native"] }
@@ -97,6 +98,8 @@ etalon-model-io = { path = "../etalon/crates/etalon-model-io" }
 etalon-tensor = { path = "../etalon/crates/etalon-tensor" }
 etalon-inference = { path = "../etalon/crates/etalon-inference" }
 etalon-render = { path = "../etalon/crates/etalon-render" }
+etalon-resources = { path = "../etalon/crates/etalon-resources" }
+etalon-wasm = { path = "../etalon/crates/etalon-wasm" }
 
 [patch."https://github.com/mediaprophet/hypermedia-production.git"]
 vector-compute-shaders = { path = "../Aether/vendor/hypermedia/vector-compute-shaders" }
