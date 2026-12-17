@@ -74,33 +74,39 @@ pub struct MultiRepoAssetCatalog {
 }
 
 impl MultiRepoAssetCatalog {
-    /// Returns the default local ecosystem asset roots on this machine.
+    /// Returns the default local ecosystem asset roots, resolving sibling directories relative
+    /// to the current workspace parent (with `C:\github` fallback on Windows).
     pub fn default_ecosystem_roots() -> Vec<AssetRepoRoot> {
+        let base = std::env::current_dir()
+            .ok()
+            .and_then(|d| d.parent().map(|p| p.to_path_buf()))
+            .filter(|p| p.join("synth").exists() || p.join("ecopunk").exists())
+            .unwrap_or_else(|| PathBuf::from(r"C:\github"));
         vec![
             AssetRepoRoot {
                 repo_name: "eco-intent".to_string(),
                 category: "Biosphere Taxa".to_string(),
-                root_path: PathBuf::from(r"C:\github\eco-intent"),
+                root_path: base.join("eco-intent"),
             },
             AssetRepoRoot {
                 repo_name: "poiesis".to_string(),
                 category: "Made-World Things & Places".to_string(),
-                root_path: PathBuf::from(r"C:\github\poiesis"),
+                root_path: base.join("poiesis"),
             },
             AssetRepoRoot {
                 repo_name: "anatomy".to_string(),
                 category: "Anatomy".to_string(),
-                root_path: PathBuf::from(r"C:\github\anatomy"),
+                root_path: base.join("anatomy"),
             },
             AssetRepoRoot {
                 repo_name: "ecopunk".to_string(),
                 category: "Ecopunk Production".to_string(),
-                root_path: PathBuf::from(r"C:\github\ecopunk"),
+                root_path: base.join("ecopunk"),
             },
             AssetRepoRoot {
                 repo_name: "synth".to_string(),
                 category: "Synth Production".to_string(),
-                root_path: PathBuf::from(r"C:\github\synth\production"),
+                root_path: base.join("synth").join("production"),
             },
         ]
     }

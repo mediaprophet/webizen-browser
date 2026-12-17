@@ -164,6 +164,20 @@ impl SocialWebHost {
         Ok(quins.len())
     }
 
+    /// Convenience wrapper that initializes (if needed) a local Solid LDP pod directory and
+    /// syncs a relationship-scoped annotation + WAC `.acl` without leaking Who-Plane `did:qi`.
+    pub fn sync_annotation_to_pod_dir(
+        &self,
+        pod_dir: &std::path::Path,
+        slug: &str,
+        ann: &SemanticAnnotation,
+    ) -> Result<usize, String> {
+        let pod = qualia_solid_bridge::PodStore::new(pod_dir);
+        pod.ensure_defaults("http://127.0.0.1:8080")
+            .map_err(|e| format!("init pod defaults: {e}"))?;
+        self.sync_annotation_to_local_pod(&pod, slug, ann)
+    }
+
     /// Executes a live protected QDNF peer exchange via [`qualia_peer::PeerHost`] and marks
     /// `identity.qdnf_peer_ready = true` on verified round-trip.
     pub fn sync_qdnf_peer_presence(&mut self, payload: &[u8]) -> Result<usize, String> {

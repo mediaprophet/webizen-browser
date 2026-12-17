@@ -20,7 +20,7 @@ use aether_native::winit::keyboard::{Key as WinitKey, NamedKey as WinitNamedKey}
 use aether_native::winit::window::ResizeDirection;
 use aether_native::{CustomWidgetAttr, EtalonSurfaceWidget, use_window, use_window_event};
 use browser_core::{SecurityBadge, TabKind, TabManager};
-use browser_ext_abi::ExtensionHostRegistry;
+use browser_ext_abi::{ExtensionHostRegistry, QecpKeypair, build_signed_extension_qap};
 use personalisation_host::{PersonalisationHost, SemanticBookmark};
 use place_studio::{
     MultiRepoAssetCatalog, PlaceManifoldProject, PlacePublishJob, PublishTarget, starter_places,
@@ -37,8 +37,8 @@ use viewport_chora_2d::{
     default_traditional_web_start_html,
 };
 use viewport_webizen_3d::{
-    Animated3dIconDelegate, Webizen3dCommand, Webizen3dViewportDelegate, Webizen3dViewportHandle,
-    build_webizen_au_living_world_scene,
+    Animated3dIconDelegate, GizmoAxis, Webizen3dCommand, Webizen3dViewportDelegate,
+    Webizen3dViewportHandle, build_webizen_au_living_world_scene,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,33 +68,33 @@ struct ChromePalette {
 }
 
 const DAYLIGHT_PALETTE: ChromePalette = ChromePalette {
-    strip_bg: "#e9eef5",
-    bar_bg: "#f7f9fc",
-    surface: "#ffffff",
+    strip_bg: "#e6edf6",
+    bar_bg: "#f8fafc",
+    surface: "#f1f5f9",
     card_bg: "#ffffff",
-    input_bg: "#eef2f7",
-    border: "#d5dde8",
+    input_bg: "#eef2f6",
+    border: "#cbd5e1",
     text: "#0f172a",
     text_muted: "#475569",
     tab_active_bg: "#ffffff",
-    tab_inactive_bg: "#dde5f0",
+    tab_inactive_bg: "#dbe4f0",
     accent: "#0284c7",
     btn_bg: "#ffffff",
 };
 
 const OBSIDIAN_PALETTE: ChromePalette = ChromePalette {
-    strip_bg: "#090e18",
-    bar_bg: "#101829",
-    surface: "#0d1424",
-    card_bg: "#162138",
-    input_bg: "#090e18",
-    border: "#23314d",
+    strip_bg: "#070c16",
+    bar_bg: "#0d1526",
+    surface: "#0b1220",
+    card_bg: "#131e33",
+    input_bg: "#080e1a",
+    border: "#22324f",
     text: "#f1f5f9",
     text_muted: "#94a3b8",
-    tab_active_bg: "#1b2842",
-    tab_inactive_bg: "#0f172a",
-    accent: "#0284c7",
-    btn_bg: "#162138",
+    tab_active_bg: "#172540",
+    tab_inactive_bg: "#0e1729",
+    accent: "#38bdf8",
+    btn_bg: "#16233b",
 };
 
 #[component]
@@ -109,7 +109,7 @@ pub fn WebizenBrowserApp() -> Element {
     let mut alt_down = use_signal(|| false);
     let mut shift_down = use_signal(|| false);
 
-    let mut dark_mode = use_signal(|| false);
+    let mut dark_mode = use_signal(|| true);
 
     let mut tabs = use_signal(|| {
         let mut mgr = TabManager::new();
@@ -171,7 +171,13 @@ pub fn WebizenBrowserApp() -> Element {
     let mut scenario_io_status = use_signal(String::new);
     let mut compiled_preview = use_signal(String::new);
 
-    let ext_registry = use_signal(|| {
+    let mut p64_vault_input = use_signal(String::new);
+    let mut solid_webid_input = use_signal(|| "https://pod.civics.au/natural-person/profile/card#me".to_string());
+    let mut social_note_input = use_signal(|| "Shared stewardship note from Webizen Browser".to_string());
+    let mut social_status_msg = use_signal(|| "Who-Plane (did:qi) isolated from Handle-Plane (WebID).".to_string());
+    let mut qap_lifecycle_msg = use_signal(|| "Starter .qap modules verified & active.".to_string());
+
+    let mut ext_registry = use_signal(|| {
         let mut reg = ExtensionHostRegistry::new();
         let p_manifest = PersonalisationHost::starter_qap_manifest();
         let p_caps = p_manifest.requested_capabilities.clone();
@@ -824,11 +830,53 @@ pub fn WebizenBrowserApp() -> Element {
                     }
 
                     {
+                        let is_starred = active_tab.as_ref().is_some_and(|t| {
+                            personalisation
+                                .read()
+                                .bookmarks
+                                .iter()
+                                .any(|b| b.uri.eq_ignore_ascii_case(&t.uri))
+                        });
+                        let star_color = if is_starred { "#f59e0b" } else { pal.text_muted };
+                        let star_glyph = if is_starred { "★" } else { "☆" };
+                        let sel_sem = status_3d.selected_semantic_id;
+                        rsx! {
+                            button {
+                                style: "display: flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 14px; background-color: transparent; border: 0px solid transparent; color: {star_color}; font-size: 14px; flex-shrink: 0;",
+                                onclick: move |_| {
+                                    if let Some(snap) = tabs.read().active_snapshot() {
+                                        let exists = personalisation
+                                            .read()
+                                            .bookmarks
+                                            .iter()
+                                            .any(|b| b.uri.eq_ignore_ascii_case(&snap.uri));
+                                        if exists {
+                                            personalisation
+                                                .write()
+                                                .bookmarks
+                                                .retain(|b| !b.uri.eq_ignore_ascii_case(&snap.uri));
+                                        } else {
+                                            personalisation.write().add_bookmark(SemanticBookmark {
+                                                uri: snap.uri,
+                                                title: snap.title,
+                                                kind: snap.kind,
+                                                tags: vec!["starred".to_string()],
+                                                semantic_entity_id: sel_sem,
+                                            });
+                                        }
+                                    }
+                                },
+                                "{star_glyph}"
+                            }
+                        }
+                    }
+
+                    {
                         let chora_for_toggle = chora_2d_handle.clone();
                         let webizen_for_toggle = webizen_3d_handle.clone();
                         rsx! {
                             button {
-                                style: "display: flex; align-items: center; justify-content: center; padding: 0px 10px; height: 28px; border-radius: 14px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.accent}; font-size: 11px;",
+                                style: "display: flex; align-items: center; justify-content: center; padding: 0px 10px; height: 28px; border-radius: 14px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.accent}; font-size: 11px; flex-shrink: 0;",
                                 onclick: move |_| {
                                     let cur = tabs.read().active_snapshot();
                                     if let Some(cur) = cur
@@ -838,8 +886,8 @@ pub fn WebizenBrowserApp() -> Element {
                                     }
                                 },
                                 {match tabs.read().active_snapshot().map(|s| s.kind) {
-                                    Some(TabKind::World3D | TabKind::HybridSpatialWeb) => "Native 3D -> Web/WASM",
-                                    _ => "Web/WASM -> Native 3D",
+                                    Some(TabKind::World3D | TabKind::HybridSpatialWeb) => "3D ⇄ Web",
+                                    _ => "Web ⇄ 3D",
                                 }}
                             }
                         }
@@ -1042,28 +1090,69 @@ pub fn WebizenBrowserApp() -> Element {
                         div {
                             style: "{hud_row_style}",
 
+                            {
+                                let w3d_f = webizen_3d_handle.clone();
+                                let w3d_g = webizen_3d_handle.clone();
+                                let w3d_o = webizen_3d_handle.clone();
+                                let w3d_gx = webizen_3d_handle.clone();
+                                let w3d_gy = webizen_3d_handle.clone();
+                                let w3d_gz = webizen_3d_handle.clone();
+                                rsx! {
+                                    button {
+                                        style: "padding: 0px 9px; height: 26px; border-radius: 7px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.accent}; font-size: 11px; flex-shrink: 0;",
+                                        onclick: move |_| w3d_f.send(Webizen3dCommand::TeleportRealm("field-studio".to_string())),
+                                        "Field"
+                                    }
+                                    button {
+                                        style: "padding: 0px 9px; height: 26px; border-radius: 7px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.accent}; font-size: 11px; flex-shrink: 0;",
+                                        onclick: move |_| w3d_g.send(Webizen3dCommand::TeleportRealm("community-grounds".to_string())),
+                                        "Grounds"
+                                    }
+                                    button {
+                                        style: "padding: 0px 9px; height: 26px; border-radius: 7px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.accent}; font-size: 11px; flex-shrink: 0;",
+                                        onclick: move |_| w3d_o.send(Webizen3dCommand::TeleportRealm("earth-solar-orbit".to_string())),
+                                        "Orbit"
+                                    }
+                                    button {
+                                        style: "width: 30px; height: 26px; border-radius: 7px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: #ef4444; font-size: 11px; flex-shrink: 0;",
+                                        onclick: move |_| w3d_gx.send(Webizen3dCommand::DragSelectedGizmo { axis: GizmoAxis::X, delta: 0.4 }),
+                                        "X+"
+                                    }
+                                    button {
+                                        style: "width: 30px; height: 26px; border-radius: 7px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: #22c55e; font-size: 11px; flex-shrink: 0;",
+                                        onclick: move |_| w3d_gy.send(Webizen3dCommand::DragSelectedGizmo { axis: GizmoAxis::Y, delta: 0.4 }),
+                                        "Y+"
+                                    }
+                                    button {
+                                        style: "width: 30px; height: 26px; border-radius: 7px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: #3b82f6; font-size: 11px; flex-shrink: 0;",
+                                        onclick: move |_| w3d_gz.send(Webizen3dCommand::DragSelectedGizmo { axis: GizmoAxis::Z, delta: 0.4 }),
+                                        "Z+"
+                                    }
+                                }
+                            }
+
                             button {
-                                style: "{hud_btn_style}",
+                                style: "width: 30px; height: 26px; border-radius: 7px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text}; font-size: 12px; flex-shrink: 0;",
                                 onclick: move |_| webizen_for_orbit_l.send(Webizen3dCommand::OrbitDelta { yaw_rad: -0.25, pitch_rad: 0.0 }),
-                                "Orbit Left"
+                                "⟲"
                             }
                             button {
-                                style: "{hud_btn_style}",
+                                style: "width: 30px; height: 26px; border-radius: 7px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text}; font-size: 12px; flex-shrink: 0;",
                                 onclick: move |_| webizen_for_orbit_r.send(Webizen3dCommand::OrbitDelta { yaw_rad: 0.25, pitch_rad: 0.0 }),
-                                "Orbit Right"
+                                "⟳"
                             }
                             button {
-                                style: "width: 68px; height: 28px; border-radius: 7px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text}; font-size: 11px;",
+                                style: "width: 28px; height: 26px; border-radius: 7px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text}; font-size: 12px; flex-shrink: 0;",
                                 onclick: move |_| webizen_for_zoom_in.send(Webizen3dCommand::DollyDelta(-0.6)),
-                                "Zoom +"
+                                "＋"
                             }
                             button {
-                                style: "width: 68px; height: 28px; border-radius: 7px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text}; font-size: 11px;",
+                                style: "width: 28px; height: 26px; border-radius: 7px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text}; font-size: 12px; flex-shrink: 0;",
                                 onclick: move |_| webizen_for_zoom_out.send(Webizen3dCommand::DollyDelta(0.6)),
-                                "Zoom -"
+                                "−"
                             }
                             button {
-                                style: "width: 72px; height: 28px; border-radius: 7px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text_muted}; font-size: 11px;",
+                                style: "padding: 0px 8px; height: 26px; border-radius: 7px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text_muted}; font-size: 11px; flex-shrink: 0;",
                                 onclick: move |_| webizen_for_reset.send(Webizen3dCommand::ResetCamera),
                                 "Reset"
                             }
@@ -1071,19 +1160,45 @@ pub fn WebizenBrowserApp() -> Element {
                             div { style: "{hud_spacer_style}" }
 
                             span {
-                                style: "color: #0284c7; font-size: 12px;",
-                                "{picked_label}"
+                                style: "color: {pal.accent}; font-size: 11px;",
+                                "WASD · {picked_label}"
                             }
                         }
                     }
                 }
 
                 // =============================================================
-                // CONTEXTUAL RIGHT DRAWER (360px x 738px — ROUNDED CARDS)
+                // CONTEXTUAL RIGHT DRAWER (360px — SCROLLABLE STUDIO INSPECTOR)
                 // =============================================================
                 if drawer_open {
                     aside {
                         style: "{drawer_style}",
+
+                        {
+                            let (drawer_title, drawer_sub) = match drawer() {
+                                ActiveDrawer::PlaceStudio => ("Place Studio", "Compose .10d assets & publish Place manifolds"),
+                                ActiveDrawer::SynthLlm => ("Synth & Local LLM", "Etalon .p64 inference & Holographic 10D v2 seal"),
+                                ActiveDrawer::ScenarioStudio => ("Scenario Studio", "Actors, branching LogicExpr & 3D triggers"),
+                                ActiveDrawer::Personalisation => ("Personalisation (.qap)", "Bookmarks, lenses & QECP extension lifecycle"),
+                                ActiveDrawer::SocialWeb => ("Social-Web (.qap)", "Solid LDP + WAC pods & QDNF peer presence"),
+                                ActiveDrawer::None => ("", ""),
+                            };
+                            rsx! {
+                                div {
+                                    style: "display: flex; flex-direction: row; align-items: center; justify-content: space-between; width: 336px; padding: 6px 4px 8px 4px; border-bottom: 1px solid {pal.border}; flex-shrink: 0;",
+                                    div {
+                                        style: "display: flex; flex-direction: column; gap: 2px;",
+                                        span { style: "color: {pal.text}; font-size: 14px;", "{drawer_title}" }
+                                        span { style: "color: {pal.text_muted}; font-size: 11px;", "{drawer_sub}" }
+                                    }
+                                    button {
+                                        style: "width: 26px; height: 26px; border-radius: 7px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text_muted}; font-size: 12px;",
+                                        onclick: move |_| drawer.set(ActiveDrawer::None),
+                                        "✕"
+                                    }
+                                }
+                            }
+                        }
 
                         if drawer() == ActiveDrawer::PlaceStudio {
                             div {
@@ -1225,7 +1340,10 @@ pub fn WebizenBrowserApp() -> Element {
                                     style: "width: 310px; height: 32px; border-radius: 8px; background-color: #059669; border: 0px solid transparent; color: #ffffff; font-size: 12px;",
                                     onclick: move |_| {
                                         let slug = place_project.read().place.slug.clone();
-                                        let save_dir = PathBuf::from(r"C:\github\webizen-browser\saved-places").join(&slug);
+                                        let save_dir = std::env::current_dir()
+                                            .unwrap_or_else(|_| PathBuf::from("."))
+                                            .join("saved-places")
+                                            .join(&slug);
                                         let vibe_src = compile_to_vibescript(&scenario_graph.read());
                                         let n3_src = compile_to_n3(&scenario_graph.read());
                                         match place_project.write().save_locally(&save_dir, Some(&vibe_src), Some(&n3_src)) {
@@ -1284,6 +1402,25 @@ pub fn WebizenBrowserApp() -> Element {
                                         },
                                         "Online API"
                                     }
+                                }
+                                input {
+                                    style: "{field_style}",
+                                    value: "{p64_vault_input}",
+                                    oninput: move |evt| p64_vault_input.set(evt.value()),
+                                }
+                                button {
+                                    style: "{soft_btn_style}",
+                                    onclick: move |_| {
+                                        let raw = p64_vault_input.read().trim().to_string();
+                                        if raw.is_empty() {
+                                            synth_session.write().llm.p64_vault_path = None;
+                                            synth_status_msg.set("Cleared .p64 vault path.".to_string());
+                                        } else {
+                                            synth_session.write().llm.p64_vault_path = Some(PathBuf::from(&raw));
+                                            synth_status_msg.set(format!("Mounted Etalon .p64 vault: {raw}"));
+                                        }
+                                    },
+                                    "Mount Local Etalon .p64 Vault"
                                 }
                                 p { style: "margin: 0px; color: {pal.text_muted}; font-size: 11px;", "Model: {synth_session.read().llm.model_name}" }
                             }
@@ -1663,7 +1800,7 @@ pub fn WebizenBrowserApp() -> Element {
                         if drawer() == ActiveDrawer::Personalisation {
                             div {
                                 style: "{card_style}",
-                                span { style: "color: #0284c7; font-size: 11px;", "PERSONALISATION (.QAP MODULE)" }
+                                span { style: "color: {pal.accent}; font-size: 11px;", "LENSES & BOOKMARKS (.Q42)" }
                                 p { style: "margin: 0px; color: {pal.text}; font-size: 13px;", "{p_card.title}" }
                                 p { style: "margin: 0px; color: {pal.text_muted}; font-size: 12px;", "{p_card.summary}" }
                                 button {
@@ -1687,47 +1824,173 @@ pub fn WebizenBrowserApp() -> Element {
                                             });
                                         }
                                     },
-                                    "+ Bookmark Current Tab (.q42)"
+                                    "★ Bookmark Current Tab (.q42)"
                                 }
                                 for bm in personalisation.read().bookmarks.clone() {
                                     {
                                         let btn_s = soft_btn_style.clone();
+                                        let ch_bm = chora_2d_handle.clone();
+                                        let w3d_bm = webizen_3d_handle.clone();
                                         rsx! {
                                             button {
                                                 style: "{btn_s}",
                                                 onclick: move |_| {
                                                     if let Ok(snap) = tabs.write().navigate_active(&bm.uri) {
-                                                        omnibox_text.set(snap.uri);
+                                                        omnibox_text.set(snap.uri.clone());
+                                                        dispatch_tab_navigation(&snap, &ch_bm, &w3d_bm);
                                                     }
                                                 },
-                                                "{bm.title}"
+                                                "★ {bm.title}"
                                             }
                                         }
                                     }
                                 }
+                            }
+
+                            div {
+                                style: "{card_style}",
+                                span { style: "color: #059669; font-size: 11px;", "QECP SIGNED .QAP LIFECYCLE (ED25519 + ML-DSA-87)" }
+                                for rec in ext_registry.read().active_modules().into_iter().cloned().collect::<Vec<_>>() {
+                                    p {
+                                        key: "{rec.manifest.module_id}",
+                                        style: "margin: 0px; color: {pal.text}; font-size: 11px;",
+                                        "✓ {rec.manifest.display_name} v{rec.manifest.version}"
+                                    }
+                                }
+                                div {
+                                    style: "display: flex; flex-direction: row; width: 310px; gap: 6px;",
+                                    button {
+                                        style: "width: 152px; height: 30px; border-radius: 8px; background-color: #059669; border: 0px solid transparent; color: #ffffff; font-size: 11px;",
+                                        onclick: move |_| {
+                                            match QecpKeypair::generate() {
+                                                Ok(kp) => {
+                                                    let pub_key = kp.public_key();
+                                                    let mut m = PersonalisationHost::starter_qap_manifest();
+                                                    m.version = "0.2.0".to_string();
+                                                    m.qecp_verified = false;
+                                                    let caps = m.requested_capabilities.clone();
+                                                    match build_signed_extension_qap(
+                                                        &m,
+                                                        "let personalisation_v2 = true;\n",
+                                                        &kp,
+                                                        "did:qi:natural-person-local-author",
+                                                    ) {
+                                                        Ok(bytes) => {
+                                                            let stage_res = ext_registry
+                                                                .write()
+                                                                .stage_signed_qap_bytes(&bytes, Some(&pub_key));
+                                                            match stage_res {
+                                                                Ok(staged) => {
+                                                                    match ext_registry.write().activate_module(&staged.module_id, caps) {
+                                                                        Ok(_) => qap_lifecycle_msg.set("QECP verified & hot-upgraded to v0.2.0".to_string()),
+                                                                        Err(e) => qap_lifecycle_msg.set(format!("Activate error: {e}")),
+                                                                    }
+                                                                }
+                                                                Err(e) => qap_lifecycle_msg.set(format!("QECP verify error: {e}")),
+                                                            }
+                                                        }
+                                                        Err(e) => qap_lifecycle_msg.set(format!("Seal error: {e}")),
+                                                    }
+                                                }
+                                                Err(e) => qap_lifecycle_msg.set(format!("Keygen error: {e}")),
+                                            }
+                                        },
+                                        "Hot-Upgrade v0.2.0"
+                                    }
+                                    button {
+                                        style: "width: 152px; height: 30px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: #d97706; font-size: 11px;",
+                                        onclick: move |_| {
+                                            match ext_registry.write().rollback_module("org.webizen.personalisation.starter") {
+                                                Ok(v) => qap_lifecycle_msg.set(format!("Rolled back cleanly to v{v}")),
+                                                Err(e) => qap_lifecycle_msg.set(format!("Rollback: {e}")),
+                                            }
+                                        },
+                                        "Rollback Version"
+                                    }
+                                }
+                                p { style: "margin: 0px; color: {pal.text_muted}; font-size: 11px;", "{qap_lifecycle_msg}" }
                             }
                         }
 
                         if drawer() == ActiveDrawer::SocialWeb {
                             div {
                                 style: "{card_style}",
-                                span { style: "color: #7c3aed; font-size: 11px;", "SOCIAL-WEB & SOLID POD (.QAP MODULE)" }
-                                p { style: "margin: 0px; color: {pal.text}; font-size: 13px;", "{s_card.title}" }
-                                p { style: "margin: 0px; color: {pal.text_muted}; font-size: 12px;", "{s_card.summary}" }
+                                span { style: "color: #7c3aed; font-size: 11px;", "IDENTITY BOUNDARY (WHO-PLANE vs HANDLE-PLANE)" }
+                                p { style: "margin: 0px; color: {pal.text}; font-size: 12px;", "{s_card.title}" }
+                                p { style: "margin: 0px; color: {pal.text_muted}; font-size: 11px;", "{s_card.summary}" }
+                                p { style: "margin: 0px; color: #059669; font-size: 11px;", "Who-Plane (local only): {social_web.read().identity.natural_agent_did}" }
+
+                                input {
+                                    style: "{field_style}",
+                                    value: "{solid_webid_input}",
+                                    oninput: move |evt| solid_webid_input.set(evt.value()),
+                                }
+                                div {
+                                    style: "display: flex; flex-direction: row; width: 310px; gap: 6px;",
+                                    button {
+                                        style: "width: 152px; height: 30px; border-radius: 8px; background-color: #7c3aed; border: 0px solid transparent; color: #ffffff; font-size: 11px;",
+                                        onclick: move |_| {
+                                            let webid = solid_webid_input.read().trim().to_string();
+                                            if !webid.is_empty() {
+                                                social_web.write().connect_solid_pod(webid.clone());
+                                                social_status_msg.set(format!("Handle-Plane Solid Pod linked: {webid}"));
+                                            }
+                                        },
+                                        "Connect Solid Pod"
+                                    }
+                                    button {
+                                        style: "width: 152px; height: 30px; border-radius: 8px; background-color: #0284c7; border: 0px solid transparent; color: #ffffff; font-size: 11px;",
+                                        onclick: move |_| {
+                                            match social_web.write().sync_qdnf_peer_presence(b"webizen-3d-presence-ping") {
+                                                Ok(n) => social_status_msg.set(format!("QDNF Peer ONLINE ({n} protected bytes exchanged)")),
+                                                Err(e) => social_status_msg.set(format!("QDNF error: {e}")),
+                                            }
+                                        },
+                                        "Ping QDNF Peer"
+                                    }
+                                }
+                            }
+
+                            div {
+                                style: "{card_style}",
+                                span { style: "color: {pal.accent}; font-size: 11px;", "SOLID LDP + WAC ANNOTATIONS" }
+                                input {
+                                    style: "{field_style}",
+                                    value: "{social_note_input}",
+                                    oninput: move |evt| social_note_input.set(evt.value()),
+                                }
                                 button {
-                                    style: "width: 310px; height: 32px; border-radius: 8px; background-color: #7c3aed; border: 0px solid transparent; color: #ffffff; font-size: 12px;",
+                                    style: "width: 310px; height: 32px; border-radius: 8px; background-color: #059669; border: 0px solid transparent; color: #ffffff; font-size: 12px;",
                                     onclick: move |_| {
                                         if let Some(snap) = tabs.read().active_snapshot() {
-                                            social_web.write().add_annotation(SemanticAnnotation {
+                                            let ann = SemanticAnnotation {
                                                 target_uri: snap.uri,
                                                 target_kind: snap.kind,
                                                 semantic_entity_id: status_3d.selected_semantic_id,
-                                                note: "Saved from dual-stack browser".to_string(),
-                                                scope: RelationshipScope::PrivateSanctuary,
-                                            });
+                                                note: social_note_input.read().clone(),
+                                                scope: RelationshipScope::CooperativeGroup,
+                                            };
+                                            social_web.write().add_annotation(ann.clone());
+                                            let pod_dir = std::env::current_dir()
+                                                .unwrap_or_else(|_| PathBuf::from("."))
+                                                .join("saved-places")
+                                                .join("solid-pod");
+                                            let slug = format!("note-{}", social_web.read().annotations.len());
+                                            match social_web.read().sync_annotation_to_pod_dir(&pod_dir, &slug, &ann) {
+                                                Ok(quins) => social_status_msg.set(format!("Synced Turtle + WAC .acl ({quins} NQuins, 0 did:qi leak)")),
+                                                Err(e) => social_status_msg.set(format!("Solid sync error: {e}")),
+                                            }
                                         }
                                     },
-                                    "+ Annotate Current Page / 3D Entity"
+                                    "+ Sync Annotation to Solid Pod (LDP + WAC)"
+                                }
+                                p { style: "margin: 0px; color: {pal.text_muted}; font-size: 11px;", "{social_status_msg}" }
+                                for ann in social_web.read().annotations.iter().rev().take(4).cloned().collect::<Vec<_>>() {
+                                    div {
+                                        style: "width: 310px; padding: 6px 8px; border-radius: 8px; background-color: {pal.input_bg}; border: 1px solid {pal.border};",
+                                        p { style: "margin: 0px; color: {pal.text}; font-size: 11px;", "{ann.note}" }
+                                        p { style: "margin: 0px; color: {pal.text_muted}; font-size: 10px;", "{ann.target_uri} · {ann.scope:?}" }
+                                    }
                                 }
                                 if let Some(job) = last_publish_job.read().as_ref() {
                                     p {
@@ -1746,7 +2009,7 @@ pub fn WebizenBrowserApp() -> Element {
             // =================================================================
             footer {
                 style: "{footer_style}",
-                span { "Webizen Browser · {total_w}x{total_h} · Etalon GPU · Chora · QualiaDB" }
+                span { "Webizen Browser · {total_w}×{total_h} · Etalon GPU · Chora · QualiaDB" }
                 div {
                     style: "display: flex; flex-direction: row; align-items: center; gap: 8px;",
                     span {
@@ -1761,7 +2024,7 @@ pub fn WebizenBrowserApp() -> Element {
                         onmousedown: move |_| {
                             let _ = win_for_resize.drag_resize_window(ResizeDirection::SouthEast);
                         },
-                        "//"
+                        "◢"
                     }
                 }
             }

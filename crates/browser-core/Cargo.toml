@@ -10,6 +10,5 @@ description = "Dual-stack tab model, fail-closed protocol routing, and session s
 
 [dependencies]
 serde.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true
 url.workspace = true

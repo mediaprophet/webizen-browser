@@ -74,7 +74,9 @@ pub fn spawn_webizen_world_stream(base_url: String) -> Receiver<StreamedWorldAss
             Err(_) => return,
         };
 
-        let cache_dir = PathBuf::from(r"C:\github\webizen-browser\.qualia-cache");
+        let cache_dir = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(".qualia-cache");
         let _ = fs::create_dir_all(&cache_dir);
 
         let total = manifest.assets.len();
@@ -142,14 +144,29 @@ fn normalize_origin(raw: &str) -> String {
     "https://webizen.au".to_string()
 }
 
+fn workspace_sibling_root() -> PathBuf {
+    std::env::current_dir()
+        .ok()
+        .and_then(|d| d.parent().map(|p| p.to_path_buf()))
+        .filter(|p| p.join("webizen-website").exists() || p.join("eco-intent").exists())
+        .unwrap_or_else(|| PathBuf::from(r"C:\github"))
+}
+
 fn fetch_manifest(origin: &str) -> Result<NativeWorldManifest, String> {
     // Prefer local sibling webizen-website manifest if present (instant zero-latency), else live HTTPS!
-    let local_manifest = PathBuf::from(r"C:\github\webizen-website\_site\data\ewm\gis\cotter-scene.json");
-    if origin.contains("webizen.au") && local_manifest.exists() {
-        if let Ok(text) = fs::read_to_string(&local_manifest)
-            && let Ok(parsed) = serde_json::from_str::<NativeWorldManifest>(&text)
-        {
-            return Ok(parsed);
+    let sibling_root = workspace_sibling_root();
+    let local_candidates = [
+        sibling_root.join("webizen-website/site/data/ewm/gis/cotter-scene.json"),
+        sibling_root.join("webizen-website/_site/data/ewm/gis/cotter-scene.json"),
+    ];
+    if origin.contains("webizen.au") {
+        for local_manifest in &local_candidates {
+            if local_manifest.exists()
+                && let Ok(text) = fs::read_to_string(local_manifest)
+                && let Ok(parsed) = serde_json::from_str::<NativeWorldManifest>(&text)
+            {
+                return Ok(parsed);
+            }
         }
     }
 
@@ -180,7 +197,7 @@ fn load_or_stream_10d(
         }
     }
 
-    // 2. Local sibling repo fast path (/intenteco/... -> C:\github\eco-intent\..., /poiesis/... -> C:\github\poiesis\...)
+    // 2. Local sibling repo fast path (/intenteco/... -> ../eco-intent/..., /poiesis/... -> ../poiesis/...)
     if let Some(local_path) = resolve_local_sibling_path(&entry.url)
         && local_path.exists()
         && let Ok(bytes) = fs::read(&local_path)
@@ -214,11 +231,12 @@ fn load_or_stream_10d(
 }
 
 fn resolve_local_sibling_path(rel_url: &str) -> Option<PathBuf> {
+    let root = workspace_sibling_root();
     if let Some(rest) = rel_url.strip_prefix("/intenteco/") {
-        return Some(PathBuf::from(r"C:\github\eco-intent").join(rest.replace('/', r"\")));
+        return Some(root.join("eco-intent").join(rest));
     }
     if let Some(rest) = rel_url.strip_prefix("/poiesis/") {
-        return Some(PathBuf::from(r"C:\github\poiesis").join(rest.replace('/', r"\")));
+        return Some(root.join("poiesis").join(rest));
     }
     None
 }

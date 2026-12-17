@@ -132,10 +132,16 @@ pub struct SynthBridgeConfig {
 
 impl Default for SynthBridgeConfig {
     fn default() -> Self {
+        let base = std::env::current_dir()
+            .ok()
+            .and_then(|d| d.parent().map(|p| p.to_path_buf()))
+            .filter(|p| p.join("synth").exists())
+            .unwrap_or_else(|| PathBuf::from(r"C:\github"));
+        let bin_name = if cfg!(windows) { "synth-mcp.exe" } else { "synth-mcp" };
         Self {
-            synth_bin_path: PathBuf::from(r"C:\github\synth\target-prod\debug\synth-mcp.exe"),
-            input_root: PathBuf::from(r"C:\github"),
-            output_root: PathBuf::from(r"C:\github\synth\production"),
+            synth_bin_path: base.join("synth").join("target-prod").join("debug").join(bin_name),
+            input_root: base.clone(),
+            output_root: base.join("synth").join("production"),
             operator_url: "http://127.0.0.1:4242/operator".to_string(),
             quality_profile: "production16".to_string(),
         }
