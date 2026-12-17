@@ -112,10 +112,56 @@ fn sanitize_id(s: &str) -> String {
         .collect()
 }
 
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Files emitted when persisting a scenario alongside its parent Place manifold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScenarioExportBundle {
+    pub json_path: PathBuf,
+    pub vibe_path: PathBuf,
+    pub n3_path: PathBuf,
+}
+
+/// Saves `scenario.json`, `scenario.vibe`, and `scenario.n3` into `place_dir`.
+pub fn save_scenario_to_place(
+    graph: &ScenarioGraph,
+    place_dir: &Path,
+) -> Result<ScenarioExportBundle, std::io::Error> {
+    fs::create_dir_all(place_dir)?;
+    let json_path = place_dir.join("scenario.json");
+    let vibe_path = place_dir.join("scenario.vibe");
+    let n3_path = place_dir.join("scenario.n3");
+
+    let json = serde_json::to_string_pretty(graph)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    fs::write(&json_path, json)?;
+    fs::write(&vibe_path, compile_to_vibescript(graph))?;
+    fs::write(&n3_path, compile_to_n3(graph))?;
+
+    Ok(ScenarioExportBundle {
+        json_path,
+        vibe_path,
+        n3_path,
+    })
+}
+
+/// Loads `scenario.json` back from a Place directory for lossless round-trip editing.
+pub fn load_scenario_from_place(place_dir: &Path) -> Result<ScenarioGraph, String> {
+    let json_path = place_dir.join("scenario.json");
+    let raw = fs::read_to_string(&json_path)
+        .map_err(|e| format!("failed to read {}: {e}", json_path.display()))?;
+    serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse {}: {e}", json_path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{starter_civics_scenario, validate_scenario};
+    use crate::model::{
+        DialogueChoice, DialogueNode, EnvironmentTrigger, LogicExpr, ScenarioActor, StateEffect,
+        TriggerKind, starter_civics_scenario, validate_scenario,
+    };
     use crate::simulator::ScenarioSimulator;
 
     #[test]
@@ -145,5 +191,99 @@ mod tests {
         assert!(vibe.contains("scenario.register"));
         let n3 = compile_to_n3(&graph);
         assert!(n3.contains("qualia:branchesTo"));
+    }
+
+    #[test]
+    fn authors_three_branch_scenario_fires_3d_pick_trigger_and_round_trips_to_place() {
+        let mut graph = starter_civics_scenario("qualia://place/river-commons");
+        graph.upsert_actor(ScenarioActor {
+            actor_id: "hydrologist".to_string(),
+            display_name: "River Hydrologist".to_string(),
+            role: "Watershed Guide".to_string(),
+            bound_instance_id: Some("asset-river-gauge-10d".to_string()),
+        });
+        graph.add_node(DialogueNode {
+            node_id: "river-check".to_string(),
+            speaker_actor_id: "hydrologist".to_string(),
+            line_text: "The river gauge shows healthy autumn flow. Pick one of three stewardship branches.".to_string(),
+            tone: "measured".to_string(),
+            entry_effects: vec![],
+            choices: vec![
+                DialogueChoice {
+                    choice_id: "branch-1-monitor".to_string(),
+                    label: "Log water sample".to_string(),
+                    condition: LogicExpr::Always,
+                    effects: vec![StateEffect::AddCounter {
+                        key: "community_trust".to_string(),
+                        delta: 2,
+                    }],
+                    next_node_id: Some("welcome".to_string()),
+                },
+                DialogueChoice {
+                    choice_id: "branch-2-flora".to_string(),
+                    label: "Inspect riparian flora".to_string(),
+                    condition: LogicExpr::Always,
+                    effects: vec![StateEffect::SetFlag {
+                        key: "inspected_flora".to_string(),
+                        value: true,
+                    }],
+                    next_node_id: Some("flora-survey".to_string()),
+                },
+                DialogueChoice {
+                    choice_id: "branch-3-council".to_string(),
+                    label: "Present findings at pavilion".to_string(),
+                    condition: LogicExpr::CounterGte {
+                        key: "community_trust".to_string(),
+                        min: 2,
+                    },
+                    effects: vec![],
+                    next_node_id: Some("pavilion-review".to_string()),
+                },
+            ],
+        });
+        graph.upsert_trigger(EnvironmentTrigger {
+            trigger_id: "pick-river-gauge".to_string(),
+            kind: TriggerKind::OnPick3dEntity {
+                instance_id: "asset-river-gauge-10d".to_string(),
+            },
+            condition: LogicExpr::Always,
+            start_dialogue_node: Some("river-check".to_string()),
+            effects: vec![StateEffect::EmitWorldEvent {
+                event_name: "gauge_clicked".to_string(),
+                payload: "asset-river-gauge-10d".to_string(),
+            }],
+        });
+
+        assert!(validate_scenario(&graph).is_empty());
+
+        let mut sim = ScenarioSimulator::start(&graph);
+        let picked = sim
+            .fire_pick_3d_entity(&graph, "asset-river-gauge-10d")
+            .expect("3D pick trigger should fire");
+        assert_eq!(picked.current_node_id.as_deref(), Some("river-check"));
+        assert_eq!(picked.speaker, "River Hydrologist");
+        assert_eq!(picked.choices.len(), 3);
+        assert!(!picked.choices[2].unlocked, "branch 3 requires trust >= 2");
+
+        // Taking branch 1 raises trust to 3, unlocking branch 3 on return
+        sim.choose(&graph, "branch-1-monitor");
+        let picked_again = sim
+            .fire_pick_3d_entity(&graph, "asset-river-gauge-10d")
+            .expect("trigger fires again");
+        assert!(picked_again.choices[2].unlocked);
+        let branch3 = sim.choose(&graph, "branch-3-council");
+        assert_eq!(branch3.current_node_id.as_deref(), Some("pavilion-review"));
+
+        // Round-trip persistence to Place directory
+        let tmp = std::env::temp_dir().join("webizen-wp6-scenario-roundtrip");
+        let _ = fs::remove_dir_all(&tmp);
+        let exported = save_scenario_to_place(&graph, &tmp).expect("save scenario");
+        assert!(exported.json_path.exists());
+        assert!(exported.vibe_path.exists());
+        assert!(exported.n3_path.exists());
+
+        let reloaded = load_scenario_from_place(&tmp).expect("reload scenario");
+        assert_eq!(reloaded, graph);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

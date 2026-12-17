@@ -122,6 +122,54 @@ impl ScenarioGraph {
             false
         }
     }
+
+    pub fn upsert_actor(&mut self, actor: ScenarioActor) {
+        if let Some(existing) = self.actors.iter_mut().find(|a| a.actor_id == actor.actor_id) {
+            *existing = actor;
+        } else {
+            self.actors.push(actor);
+        }
+    }
+
+    pub fn remove_actor(&mut self, actor_id: &str) -> bool {
+        let before = self.actors.len();
+        self.actors.retain(|a| a.actor_id != actor_id);
+        self.actors.len() != before
+    }
+
+    pub fn remove_node(&mut self, node_id: &str) -> bool {
+        let before = self.nodes.len();
+        self.nodes.retain(|n| n.node_id != node_id);
+        self.nodes.len() != before
+    }
+
+    pub fn remove_choice(&mut self, node_id: &str, choice_id: &str) -> bool {
+        if let Some(node) = self.nodes.iter_mut().find(|n| n.node_id == node_id) {
+            let before = node.choices.len();
+            node.choices.retain(|c| c.choice_id != choice_id);
+            node.choices.len() != before
+        } else {
+            false
+        }
+    }
+
+    pub fn upsert_trigger(&mut self, trigger: EnvironmentTrigger) {
+        if let Some(existing) = self
+            .triggers
+            .iter_mut()
+            .find(|t| t.trigger_id == trigger.trigger_id)
+        {
+            *existing = trigger;
+        } else {
+            self.triggers.push(trigger);
+        }
+    }
+
+    pub fn remove_trigger(&mut self, trigger_id: &str) -> bool {
+        let before = self.triggers.len();
+        self.triggers.retain(|t| t.trigger_id != trigger_id);
+        self.triggers.len() != before
+    }
 }
 
 /// Validates dialogue links, actor bindings, and trigger targets before compiling or publishing.

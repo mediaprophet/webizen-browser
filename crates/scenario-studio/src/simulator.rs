@@ -174,4 +174,100 @@ impl ScenarioSimulator {
         }
         self.current_view(graph)
     }
+
+    /// Fires matching `OnPick3dEntity` triggers when the user clicks a placed 3D asset or bound actor.
+    pub fn fire_pick_3d_entity(
+        &mut self,
+        graph: &ScenarioGraph,
+        entity_id_or_label: &str,
+    ) -> Option<SimulationStepOutcome> {
+        let target_norm = entity_id_or_label.trim();
+        if target_norm.is_empty() {
+            return None;
+        }
+        let matching = graph.triggers.iter().find(|trig| {
+            let matches_kind = match &trig.kind {
+                crate::model::TriggerKind::OnPick3dEntity { instance_id } => {
+                    instance_id.eq_ignore_ascii_case(target_norm)
+                        || target_norm
+                            .to_ascii_lowercase()
+                            .contains(&instance_id.to_ascii_lowercase())
+                }
+                _ => false,
+            };
+            matches_kind && self.eval_expr(&trig.condition)
+        })?;
+
+        for eff in &matching.effects {
+            self.apply_effect(eff);
+        }
+        if let Some(start_node) = &matching.start_dialogue_node {
+            self.current_node_id = Some(start_node.clone());
+            if let Some(node) = graph.find_node(start_node) {
+                self.visited_nodes.insert(node.node_id.clone());
+                for eff in &node.entry_effects {
+                    self.apply_effect(eff);
+                }
+            }
+            Some(self.current_view(graph))
+        } else {
+            Some(self.current_view(graph))
+        }
+    }
+
+    /// Fires matching `OnProximity` triggers when the camera enters an entity's radius.
+    pub fn fire_proximity(
+        &mut self,
+        graph: &ScenarioGraph,
+        entity_id: &str,
+        distance_m: f32,
+    ) -> Option<SimulationStepOutcome> {
+        let matching = graph.triggers.iter().find(|trig| {
+            let matches_kind = match &trig.kind {
+                crate::model::TriggerKind::OnProximity {
+                    instance_id,
+                    radius_m_x10,
+                } => {
+                    instance_id.eq_ignore_ascii_case(entity_id)
+                        && distance_m <= (*radius_m_x10 as f32) * 0.1
+                }
+                _ => false,
+            };
+            matches_kind && self.eval_expr(&trig.condition)
+        })?;
+        for eff in &matching.effects {
+            self.apply_effect(eff);
+        }
+        if let Some(start_node) = &matching.start_dialogue_node {
+            self.current_node_id = Some(start_node.clone());
+            if let Some(node) = graph.find_node(start_node) {
+                self.visited_nodes.insert(node.node_id.clone());
+                for eff in &node.entry_effects {
+                    self.apply_effect(eff);
+                }
+            }
+        }
+        Some(self.current_view(graph))
+    }
+
+    /// Fires matching `OnEnterPlace` triggers when entering a Place manifold.
+    pub fn fire_enter_place(&mut self, graph: &ScenarioGraph) -> Option<SimulationStepOutcome> {
+        let matching = graph.triggers.iter().find(|trig| {
+            matches!(trig.kind, crate::model::TriggerKind::OnEnterPlace)
+                && self.eval_expr(&trig.condition)
+        })?;
+        for eff in &matching.effects {
+            self.apply_effect(eff);
+        }
+        if let Some(start_node) = &matching.start_dialogue_node {
+            self.current_node_id = Some(start_node.clone());
+            if let Some(node) = graph.find_node(start_node) {
+                self.visited_nodes.insert(node.node_id.clone());
+                for eff in &node.entry_effects {
+                    self.apply_effect(eff);
+                }
+            }
+        }
+        Some(self.current_view(graph))
+    }
 }

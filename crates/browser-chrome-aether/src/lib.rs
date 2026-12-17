@@ -26,8 +26,9 @@ use place_studio::{
     MultiRepoAssetCatalog, PlaceManifoldProject, PlacePublishJob, PublishTarget, starter_places,
 };
 use scenario_studio::{
-    DialogueChoice, DialogueNode, EnvironmentTrigger, LogicExpr, ScenarioSimulator, StateEffect,
-    TriggerKind, compile_to_n3, compile_to_vibescript, starter_civics_scenario, validate_scenario,
+    DialogueChoice, DialogueNode, EnvironmentTrigger, LogicExpr, ScenarioActor, ScenarioSimulator,
+    StateEffect, TriggerKind, compile_to_n3, compile_to_vibescript, load_scenario_from_place,
+    save_scenario_to_place, starter_civics_scenario, validate_scenario,
 };
 use social_web_host::{RelationshipScope, SemanticAnnotation, SocialWebHost};
 use synth_llm_bridge::{LlmProviderConfig, SynthActionKind, SynthLlmSession};
@@ -162,6 +163,12 @@ pub fn WebizenBrowserApp() -> Element {
     let mut new_node_id = use_signal(|| "custom-beat-1".to_string());
     let mut new_node_line =
         use_signal(|| "What ecological or civic priority should we record here?".to_string());
+    let mut new_actor_id = use_signal(|| "guide".to_string());
+    let mut new_actor_name = use_signal(|| "Watershed Guide".to_string());
+    let mut choice_condition_mode = use_signal(|| 0usize); // 0=Always, 1=CounterGte(trust>=2), 2=FlagEquals(inspected_flora)
+    let mut scenario_play_overlay_open = use_signal(|| false);
+    let mut last_picked_entity = use_signal(String::new);
+    let mut scenario_io_status = use_signal(String::new);
     let mut compiled_preview = use_signal(String::new);
 
     let ext_registry = use_signal(|| {
@@ -530,6 +537,17 @@ pub fn WebizenBrowserApp() -> Element {
         Vec::new()
     };
 
+    if let Some(picked_now) = status_3d.selected_node_label.as_deref()
+        && picked_now != last_picked_entity.read().as_str()
+    {
+        last_picked_entity.set(picked_now.to_string());
+        let g = scenario_graph.read().clone();
+        if scenario_sim.write().fire_pick_3d_entity(&g, picked_now).is_some() {
+            scenario_play_overlay_open.set(true);
+        }
+    }
+
+    let selected_entity_for_actor = status_3d.selected_node_label.clone();
     let picked_label = status_3d
         .selected_node_label
         .as_deref()
@@ -976,6 +994,51 @@ pub fn WebizenBrowserApp() -> Element {
                             }
                         }
 
+                        if scenario_play_overlay_open() {
+                            div {
+                                style: "width: 100%; padding: 10px 16px; display: flex; flex-direction: column; gap: 6px; background-color: rgba(15, 23, 42, 0.92); border-top: 1px solid #0284c7; color: #f8fafc;",
+                                div {
+                                    style: "display: flex; flex-direction: row; align-items: center; justify-content: space-between; width: 100%;",
+                                    span {
+                                        style: "color: #38bdf8; font-size: 12px;",
+                                        "▶ {sim_view.speaker}  ·  {sim_state_summary}"
+                                    }
+                                    button {
+                                        style: "width: 24px; height: 22px; border-radius: 6px; background-color: transparent; border: 1px solid #334155; color: #cbd5e1; font-size: 11px;",
+                                        onclick: move |_| scenario_play_overlay_open.set(false),
+                                        "✕"
+                                    }
+                                }
+                                p {
+                                    style: "margin: 0px; color: #f1f5f9; font-size: 13px;",
+                                    "{sim_view.line_text}"
+                                }
+                                div {
+                                    style: "display: flex; flex-direction: row; flex-wrap: wrap; gap: 6px; width: 100%;",
+                                    for ch in sim_view.choices.clone() {
+                                        {
+                                            let cid = ch.choice_id.clone();
+                                            let unlocked = ch.unlocked;
+                                            let c_bg = if unlocked { "#0284c7" } else { "#1e293b" };
+                                            let c_fg = if unlocked { "#ffffff" } else { "#64748b" };
+                                            rsx! {
+                                                button {
+                                                    key: "{ch.choice_id}",
+                                                    style: "height: 28px; padding: 0px 12px; border-radius: 14px; background-color: {c_bg}; border: 1px solid #38bdf8; color: {c_fg}; font-size: 11px;",
+                                                    disabled: !unlocked,
+                                                    onclick: move |_| {
+                                                        let g = scenario_graph.read().clone();
+                                                        scenario_sim.write().choose(&g, &cid);
+                                                    },
+                                                    if unlocked { "{ch.label}" } else { "🔒 {ch.label}" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         div {
                             style: "{hud_row_style}",
 
@@ -1351,10 +1414,40 @@ pub fn WebizenBrowserApp() -> Element {
                         if drawer() == ActiveDrawer::ScenarioStudio {
                             div {
                                 style: "{card_style}",
-                                span { style: "color: #0f766e; font-size: 11px;", "SCENARIO, DIALOGUE & BRANCHING LOGIC" }
+                                span { style: "color: #0f766e; font-size: 11px;", "SCENARIO, ACTORS & BRANCHING LOGIC" }
                                 p { style: "margin: 0px; color: {pal.text}; font-size: 13px;", "{scenario_graph.read().title}" }
-                                p { style: "margin: 0px; color: {pal.text_muted}; font-size: 11px;", "Nodes: {scenario_graph.read().nodes.len()} · Triggers: {scenario_graph.read().triggers.len()} · Issues: {scenario_issues.len()}" }
+                                p { style: "margin: 0px; color: {pal.text_muted}; font-size: 11px;", "Actors: {scenario_graph.read().actors.len()} · Nodes: {scenario_graph.read().nodes.len()} · Triggers: {scenario_graph.read().triggers.len()} · Issues: {scenario_issues.len()}" }
 
+                                // Actor CRUD bound to 3D entity URI
+                                input {
+                                    style: "{field_style}",
+                                    value: "{new_actor_id}",
+                                    oninput: move |evt| new_actor_id.set(evt.value()),
+                                }
+                                input {
+                                    style: "{field_style}",
+                                    value: "{new_actor_name}",
+                                    oninput: move |evt| new_actor_name.set(evt.value()),
+                                }
+                                button {
+                                    style: "{soft_btn_style}",
+                                    onclick: move |_| {
+                                        let aid = new_actor_id.read().trim().to_string();
+                                        let aname = new_actor_name.read().trim().to_string();
+                                        if !aid.is_empty() && !aname.is_empty() {
+                                            let bound = selected_entity_for_actor.clone();
+                                            scenario_graph.write().upsert_actor(ScenarioActor {
+                                                actor_id: aid,
+                                                display_name: aname,
+                                                role: "Place Actor".to_string(),
+                                                bound_instance_id: bound,
+                                            });
+                                        }
+                                    },
+                                    "+ Upsert Actor (Bind Selected 3D Entity)"
+                                }
+
+                                // Dialogue Node + LogicExpr Conditional Choice Builder
                                 input {
                                     style: "{field_style}",
                                     value: "{new_node_id}",
@@ -1365,6 +1458,18 @@ pub fn WebizenBrowserApp() -> Element {
                                     value: "{new_node_line}",
                                     oninput: move |evt| new_node_line.set(evt.value()),
                                 }
+                                button {
+                                    style: "{soft_btn_style}",
+                                    onclick: move |_| {
+                                        let next = (choice_condition_mode() + 1) % 3;
+                                        choice_condition_mode.set(next);
+                                    },
+                                    {match choice_condition_mode() {
+                                        1 => "Guard: CounterGte(community_trust >= 2)",
+                                        2 => "Guard: FlagEquals(inspected_flora == true)",
+                                        _ => "Guard: Always (click to cycle)",
+                                    }}
+                                }
                                 div {
                                     style: "display: flex; flex-direction: row; width: 310px; gap: 6px;",
                                     button {
@@ -1372,9 +1477,15 @@ pub fn WebizenBrowserApp() -> Element {
                                         onclick: move |_| {
                                             let nid = new_node_id.read().clone();
                                             let line = new_node_line.read().clone();
+                                            let speaker = scenario_graph
+                                                .read()
+                                                .actors
+                                                .last()
+                                                .map(|a| a.actor_id.clone())
+                                                .unwrap_or_else(|| "steward".to_string());
                                             scenario_graph.write().add_node(DialogueNode {
                                                 node_id: nid,
-                                                speaker_actor_id: "steward".to_string(),
+                                                speaker_actor_id: speaker,
                                                 line_text: line,
                                                 tone: "collaborative".to_string(),
                                                 entry_effects: vec![],
@@ -1391,12 +1502,23 @@ pub fn WebizenBrowserApp() -> Element {
                                                 .clone()
                                                 .unwrap_or_else(|| "welcome".to_string());
                                             let target = new_node_id.read().clone();
+                                            let cond = match choice_condition_mode() {
+                                                1 => LogicExpr::CounterGte {
+                                                    key: "community_trust".to_string(),
+                                                    min: 2,
+                                                },
+                                                2 => LogicExpr::FlagEquals {
+                                                    key: "inspected_flora".to_string(),
+                                                    expected: true,
+                                                },
+                                                _ => LogicExpr::Always,
+                                            };
                                             scenario_graph.write().add_choice_to_node(
                                                 &cur_node,
                                                 DialogueChoice {
                                                     choice_id: format!("branch-{target}"),
-                                                    label: format!("Explore -> {target}"),
-                                                    condition: LogicExpr::Always,
+                                                    label: format!("Explore → {target}"),
+                                                    condition: cond,
                                                     effects: vec![StateEffect::AddCounter {
                                                         key: "community_trust".to_string(),
                                                         delta: 1,
@@ -1408,39 +1530,90 @@ pub fn WebizenBrowserApp() -> Element {
                                         "+ Link Branch Choice"
                                     }
                                 }
-                                button {
-                                    style: "{soft_btn_style}",
-                                    onclick: move |_| {
-                                        let target_node = new_node_id.read().clone();
-                                        let entity = status_3d
-                                            .selected_node_label
-                                            .clone()
-                                            .unwrap_or_else(|| place_project.read().place.place_uri.clone());
-                                        let trig_id = format!("trig-{}", scenario_graph.read().triggers.len() + 1);
-                                        scenario_graph.write().triggers.push(EnvironmentTrigger {
-                                            trigger_id: trig_id,
-                                            kind: TriggerKind::OnPick3dEntity {
-                                                instance_id: entity,
-                                            },
-                                            condition: LogicExpr::Always,
-                                            start_dialogue_node: Some(target_node),
-                                            effects: vec![],
-                                        });
-                                    },
-                                    "+ Bind Trigger to Selected 3D Entity"
+                                div {
+                                    style: "display: flex; flex-direction: row; width: 310px; gap: 6px;",
+                                    button {
+                                        style: "width: 152px; height: 28px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text}; font-size: 11px;",
+                                        onclick: move |_| {
+                                            let target_node = new_node_id.read().clone();
+                                            let entity = status_3d
+                                                .selected_node_label
+                                                .clone()
+                                                .unwrap_or_else(|| place_project.read().place.place_uri.clone());
+                                            let trig_id = format!("trig-{}", scenario_graph.read().triggers.len() + 1);
+                                            scenario_graph.write().upsert_trigger(EnvironmentTrigger {
+                                                trigger_id: trig_id,
+                                                kind: TriggerKind::OnPick3dEntity {
+                                                    instance_id: entity,
+                                                },
+                                                condition: LogicExpr::Always,
+                                                start_dialogue_node: Some(target_node),
+                                                effects: vec![],
+                                            });
+                                        },
+                                        "+ Bind 3D Trigger"
+                                    }
+                                    button {
+                                        style: "width: 152px; height: 28px; border-radius: 8px; background-color: #0284c7; border: 0px solid transparent; color: #ffffff; font-size: 11px;",
+                                        onclick: move |_| scenario_play_overlay_open.toggle(),
+                                        if scenario_play_overlay_open() { "Hide 3D Overlay" } else { "▶ Play in 3D" }
+                                    }
+                                }
+                                div {
+                                    style: "display: flex; flex-direction: row; width: 310px; gap: 6px;",
+                                    button {
+                                        style: "width: 152px; height: 28px; border-radius: 8px; background-color: #059669; border: 0px solid transparent; color: #ffffff; font-size: 11px;",
+                                        onclick: move |_| {
+                                            let place_slug = place_project.read().place.slug.clone();
+                                            let place_dir = std::env::current_dir()
+                                                .unwrap_or_else(|_| PathBuf::from("."))
+                                                .join("saved-places")
+                                                .join(&place_slug);
+                                            match save_scenario_to_place(&scenario_graph.read(), &place_dir) {
+                                                Ok(b) => scenario_io_status.set(format!(
+                                                    "Saved .json/.vibe/.n3 -> {}",
+                                                    b.json_path.display()
+                                                )),
+                                                Err(e) => scenario_io_status.set(format!("Save error: {e}")),
+                                            }
+                                        },
+                                        "Save to Place"
+                                    }
+                                    button {
+                                        style: "width: 152px; height: 28px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text}; font-size: 11px;",
+                                        onclick: move |_| {
+                                            let place_slug = place_project.read().place.slug.clone();
+                                            let place_dir = std::env::current_dir()
+                                                .unwrap_or_else(|_| PathBuf::from("."))
+                                                .join("saved-places")
+                                                .join(&place_slug);
+                                            match load_scenario_from_place(&place_dir) {
+                                                Ok(g) => {
+                                                    scenario_sim.set(ScenarioSimulator::start(&g));
+                                                    scenario_graph.set(g);
+                                                    scenario_io_status.set("Reloaded scenario.json from Place.".to_string());
+                                                }
+                                                Err(e) => scenario_io_status.set(e),
+                                            }
+                                        },
+                                        "Load from Place"
+                                    }
                                 }
                                 div {
                                     style: "display: flex; flex-direction: row; width: 310px; gap: 6px;",
                                     button {
                                         style: "width: 152px; height: 28px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: #0284c7; font-size: 11px;",
                                         onclick: move |_| compiled_preview.set(compile_to_vibescript(&scenario_graph.read())),
-                                        "Export .vibe"
+                                        "Preview .vibe"
                                     }
                                     button {
                                         style: "width: 152px; height: 28px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: #7c3aed; font-size: 11px;",
                                         onclick: move |_| compiled_preview.set(compile_to_n3(&scenario_graph.read())),
-                                        "Export .n3"
+                                        "Preview .n3"
                                     }
+                                }
+                                if !scenario_io_status.read().is_empty() {
+                                    p { style: "margin: 0px; color: #059669; font-size: 11px;", "{scenario_io_status}" }
                                 }
                             }
 

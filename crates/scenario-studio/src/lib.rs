@@ -18,7 +18,10 @@ pub mod compiler;
 pub mod model;
 pub mod simulator;
 
-pub use compiler::{compile_to_n3, compile_to_vibescript};
+pub use compiler::{
+    ScenarioExportBundle, compile_to_n3, compile_to_vibescript, load_scenario_from_place,
+    save_scenario_to_place,
+};
 pub use model::{
     DialogueChoice, DialogueNode, EnvironmentTrigger, LogicExpr, ScenarioActor, ScenarioGraph,
     ScenarioIssue, StateEffect, StateValue, TriggerKind, starter_civics_scenario,
