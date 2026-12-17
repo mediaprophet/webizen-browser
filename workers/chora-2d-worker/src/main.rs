@@ -34,7 +34,7 @@ use js_v8_host::ipc_router::HostCapabilityRouter;
 use js_v8_host::realm::JsV8Host;
 use layout_fc::types::TextLayoutStyle;
 use layout_floats_tables::{ExtendedStyleMap, layout_document_extended};
-use net_http3::client::{DEFAULT_WPT_DOCUMENT_ACCEPT, decode_response_text, send_http_request};
+use net_http3::client::{decode_response_text, send_http_request};
 use net_http3::controller::{HttpState, NetworkProfileId};
 use net_http3::network::BrowserNetworkService;
 use net_http3::tls::TlsConfiguration;
@@ -75,6 +75,21 @@ struct LinkHitBox {
     label: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct NativeWorldManifest {
+    pub env_version: Option<String>,
+    pub boot_vibe: Option<String>,
+    pub boot_q42: Option<String>,
+    pub scene: Option<String>,
+    pub construct_graph: Option<String>,
+    pub construct: Option<String>,
+    pub construct_dir: Option<String>,
+    pub hmc_zone: Option<String>,
+    pub default_spawn: Option<String>,
+    pub default_epoch: Option<String>,
+    pub place_uri: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct WorkerRenderResponse {
     url: String,
@@ -95,6 +110,8 @@ struct WorkerRenderResponse {
     focused_control: Option<u64>,
     #[serde(default)]
     submitted_url: Option<String>,
+    #[serde(default)]
+    native_world: Option<NativeWorldManifest>,
     frame_width: u32,
     frame_height: u32,
     frame_written: bool,
@@ -182,6 +199,9 @@ impl WorkerSession {
     }
 }
 
+const WEBIZEN_DOCUMENT_ACCEPT: &str =
+    "application/vnd.qualia.world+q42, text/html;q=0.9, application/xhtml+xml;q=0.9, */*;q=0.8";
+
 async fn fetch_http_bytes_with_redirects(
     initial_url: &str,
     accept: &str,
@@ -193,6 +213,10 @@ async fn fetch_http_bytes_with_redirects(
     let mut current = initial_url.to_string();
     let headers = vec![
         ("accept".to_string(), accept.to_string()),
+        (
+            "x-webizen-native-host".to_string(),
+            "etalon-qualia/1".to_string(),
+        ),
         (
             "user-agent".to_string(),
             "WebizenDualStackBrowser/0.2 (Clean-Room Chora; Etalon)".to_string(),
@@ -228,7 +252,7 @@ async fn fetch_http_bytes_with_redirects(
 
 async fn fetch_http_with_redirects(initial_url: &str) -> Result<(String, String), String> {
     let (final_url, ct, body) =
-        fetch_http_bytes_with_redirects(initial_url, DEFAULT_WPT_DOCUMENT_ACCEPT).await?;
+        fetch_http_bytes_with_redirects(initial_url, WEBIZEN_DOCUMENT_ACCEPT).await?;
     let (text, _) = decode_response_text(ct.as_deref(), &body);
     Ok((final_url, text))
 }
@@ -735,6 +759,7 @@ fn process_and_render(
 
     let mut tree = parse_html_document(&html_with_css);
     let title = extract_title(&tree).unwrap_or_else(|| resolved_url.to_string());
+    let native_world = extract_native_world_manifest(&tree);
     let mut scripts_evaluated = 0usize;
     let mut modules_evaluated = 0usize;
     let mut last_error = None;
@@ -759,6 +784,25 @@ fn process_and_render(
         };
         let realm_res = host.create_realm_with_sink(cfg, Rc::new(RefCell::new(router)));
         if let Ok(realm_id) = realm_res {
+            // Expose read-only native capability handshake on window/globalThis so sites like
+            // webizen.au can detect Etalon/QualiaDB native rendering support cleanly.
+            let _ = host.eval_source(ScriptEvalRequest {
+                realm: realm_id,
+                source_name: "webizen-native-handshake.js".to_string(),
+                source_utf8: r#"Object.defineProperty(globalThis, '__WEBIZEN_NATIVE__', {
+                    value: Object.freeze({
+                        engine: 'etalon-qualia',
+                        version: '0.1',
+                        supports10d: true,
+                        supportsQ42: true,
+                        supportsVibe: true
+                    }),
+                    writable: false,
+                    configurable: false,
+                    enumerable: true
+                });"#.to_string(),
+            });
+
             // Hydrate parsed HTML DocumentTree into V8 RealmRuntime so document.getElementById/querySelector work!
             if let Some(rt_handle) = host.realm_runtime(realm_id) {
                 std::mem::swap(&mut rt_handle.0.borrow_mut().dom, &mut tree);
@@ -1086,6 +1130,7 @@ fn process_and_render(
         form_controls_count: form_boxes.len(),
         focused_control: session.form_registry.focused_node().map(|n| n.0),
         submitted_url,
+        native_world,
         frame_width,
         frame_height,
         frame_written,
@@ -1284,6 +1329,54 @@ fn extract_title(tree: &DocumentTree) -> Option<String> {
             let trimmed = text.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
+            }
+        }
+        for &c in tree.children(id).iter().rev() {
+            stack.push(c);
+        }
+    }
+    None
+}
+
+fn extract_native_world_manifest(tree: &DocumentTree) -> Option<NativeWorldManifest> {
+    let mut stack = vec![tree.root_node_id()];
+    while let Some(id) = stack.pop() {
+        if let Some(node) = tree.node(id)
+            && let NodeKind::Element(el) = &node.kind
+            && el.tag_name.eq_ignore_ascii_case("canvas")
+            && el.attrs.iter().any(|a| {
+                a.local_name.eq_ignore_ascii_case("id")
+                    && a.value.trim().eq_ignore_ascii_case("native-world")
+            })
+        {
+            let attr = |name: &str| -> Option<String> {
+                el.attrs
+                    .iter()
+                    .find(|a| a.local_name.eq_ignore_ascii_case(name))
+                    .map(|a| a.value.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            };
+            let manifest = NativeWorldManifest {
+                env_version: attr("data-env-version"),
+                boot_vibe: attr("data-boot-vibe"),
+                boot_q42: attr("data-boot-q42"),
+                scene: attr("data-scene"),
+                construct_graph: attr("data-construct-graph"),
+                construct: attr("data-construct"),
+                construct_dir: attr("data-construct-dir"),
+                hmc_zone: attr("data-hmc-zone"),
+                default_spawn: attr("data-default-spawn"),
+                default_epoch: attr("data-default-epoch"),
+                place_uri: attr("data-place-uri"),
+            };
+            if manifest.boot_vibe.is_some()
+                || manifest.boot_q42.is_some()
+                || manifest.scene.is_some()
+                || manifest.hmc_zone.is_some()
+                || manifest.place_uri.is_some()
+                || manifest.construct.is_some()
+            {
+                return Some(manifest);
             }
         }
         for &c in tree.children(id).iter().rev() {

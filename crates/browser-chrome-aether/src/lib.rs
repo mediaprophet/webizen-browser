@@ -367,6 +367,28 @@ pub fn WebizenBrowserApp() -> Element {
     let active_ext_count = ext_registry.read().active_modules().len();
     let status_3d = webizen_3d_handle.status();
     let status_2d = chora_2d_handle.status();
+    if let (Some(tab), Some(nw)) = (active_tab.as_ref(), status_2d.native_world.as_ref())
+        && tab.kind == TabKind::Web2D
+        && tab.engine_override.is_none()
+        && status_2d.url.starts_with(tab.uri.trim_end_matches('/'))
+    {
+        let decl = browser_core::NativeWorldDeclaration {
+            env_version: nw.env_version.clone(),
+            boot_vibe: nw.boot_vibe.clone(),
+            boot_q42: nw.boot_q42.clone(),
+            scene: nw.scene.clone(),
+            construct_graph: nw.construct_graph.clone(),
+            construct: nw.construct.clone(),
+            construct_dir: nw.construct_dir.clone(),
+            hmc_zone: nw.hmc_zone.clone(),
+            default_spawn: nw.default_spawn.clone(),
+            default_epoch: nw.default_epoch.clone(),
+            place_uri: nw.place_uri.clone(),
+        };
+        if let Some(promoted) = tabs.write().promote_native_world(tab.id, decl) {
+            webizen_3d_handle.send(Webizen3dCommand::LoadWorldUri(promoted.uri));
+        }
+    }
     let p_card = personalisation.read().render_rail_card();
     let s_card = social_web.read().render_rail_card();
 
@@ -739,6 +761,28 @@ pub fn WebizenBrowserApp() -> Element {
                                 }
                             }
                         },
+                    }
+
+                    {
+                        let chora_for_toggle = chora_2d_handle.clone();
+                        let webizen_for_toggle = webizen_3d_handle.clone();
+                        rsx! {
+                            button {
+                                style: "display: flex; align-items: center; justify-content: center; padding: 0px 10px; height: 28px; border-radius: 14px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.accent}; font-size: 11px;",
+                                onclick: move |_| {
+                                    let cur = tabs.read().active_snapshot();
+                                    if let Some(cur) = cur
+                                        && let Some(toggled) = tabs.write().toggle_engine_mode(cur.id)
+                                    {
+                                        dispatch_tab_navigation(&toggled, &chora_for_toggle, &webizen_for_toggle);
+                                    }
+                                },
+                                {match tabs.read().active_snapshot().map(|s| s.kind) {
+                                    Some(TabKind::World3D | TabKind::HybridSpatialWeb) => "Native 3D -> Web/WASM",
+                                    _ => "Web/WASM -> Native 3D",
+                                }}
+                            }
+                        }
                     }
 
                     button {

@@ -104,6 +104,22 @@ pub struct LinkHitBox {
     pub label: String,
 }
 
+/// Declarative `<canvas id="native-world" data-...>` world metadata reported by `chora-2d-worker`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeWorldManifest {
+    pub env_version: Option<String>,
+    pub boot_vibe: Option<String>,
+    pub boot_q42: Option<String>,
+    pub scene: Option<String>,
+    pub construct_graph: Option<String>,
+    pub construct: Option<String>,
+    pub construct_dir: Option<String>,
+    pub hmc_zone: Option<String>,
+    pub default_spawn: Option<String>,
+    pub default_epoch: Option<String>,
+    pub place_uri: Option<String>,
+}
+
 /// Metadata response returned by `chora-2d-worker`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Chora2dDocumentStatus {
@@ -126,6 +142,8 @@ pub struct Chora2dDocumentStatus {
     pub focused_control: Option<u64>,
     #[serde(default)]
     pub submitted_url: Option<String>,
+    #[serde(default)]
+    pub native_world: Option<NativeWorldManifest>,
     pub frame_width: u32,
     pub frame_height: u32,
     pub frame_written: bool,

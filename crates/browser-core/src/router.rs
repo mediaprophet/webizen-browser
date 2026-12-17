@@ -24,6 +24,111 @@ pub enum RoutingError {
     UnsupportedScheme(String),
 }
 
+/// Declarative native Webizen world contract discovered from an HTML page's
+/// `<canvas id="native-world" data-boot-vibe=... data-boot-q42=... data-hmc-zone=...>` element.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeWorldDeclaration {
+    pub env_version: Option<String>,
+    pub boot_vibe: Option<String>,
+    pub boot_q42: Option<String>,
+    pub scene: Option<String>,
+    pub construct_graph: Option<String>,
+    pub construct: Option<String>,
+    pub construct_dir: Option<String>,
+    pub hmc_zone: Option<String>,
+    pub default_spawn: Option<String>,
+    pub default_epoch: Option<String>,
+    pub place_uri: Option<String>,
+}
+
+impl NativeWorldDeclaration {
+    pub fn has_world_contract(&self) -> bool {
+        self.boot_vibe.is_some()
+            || self.boot_q42.is_some()
+            || self.scene.is_some()
+            || self.hmc_zone.is_some()
+            || self.place_uri.is_some()
+            || self.construct.is_some()
+    }
+}
+
+/// Inspects raw HTML for a `<canvas id="native-world" ...>` element declaring native Webizen
+/// world boot assets (`data-boot-vibe`, `data-boot-q42`, `data-hmc-zone`, `data-place-uri`, etc.).
+pub fn detect_native_world_in_html(html: &str) -> Option<NativeWorldDeclaration> {
+    let lower = html.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel_start) = lower[search_from..].find("<canvas") {
+        let start = search_from + rel_start;
+        let rest = &html[start..];
+        let Some(tag_end) = rest.find('>') else {
+            break;
+        };
+        let tag_slice = &rest[..tag_end];
+        search_from = start + tag_end + 1;
+
+        let id = extract_html_attr(tag_slice, "id");
+        if id
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("native-world"))
+        {
+            let decl = NativeWorldDeclaration {
+                env_version: extract_html_attr(tag_slice, "data-env-version"),
+                boot_vibe: extract_html_attr(tag_slice, "data-boot-vibe"),
+                boot_q42: extract_html_attr(tag_slice, "data-boot-q42"),
+                scene: extract_html_attr(tag_slice, "data-scene"),
+                construct_graph: extract_html_attr(tag_slice, "data-construct-graph"),
+                construct: extract_html_attr(tag_slice, "data-construct"),
+                construct_dir: extract_html_attr(tag_slice, "data-construct-dir"),
+                hmc_zone: extract_html_attr(tag_slice, "data-hmc-zone"),
+                default_spawn: extract_html_attr(tag_slice, "data-default-spawn"),
+                default_epoch: extract_html_attr(tag_slice, "data-default-epoch"),
+                place_uri: extract_html_attr(tag_slice, "data-place-uri"),
+            };
+            if decl.has_world_contract() {
+                return Some(decl);
+            }
+        }
+    }
+    None
+}
+
+fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = format!("{attr_name}=");
+    let mut pos = 0usize;
+    while let Some(idx) = lower[pos..].find(&needle) {
+        let abs = pos + idx;
+        let boundary_ok = abs == 0
+            || lower.as_bytes()[abs - 1].is_ascii_whitespace()
+            || lower.as_bytes()[abs - 1] == b'<';
+        pos = abs + needle.len();
+        if !boundary_ok {
+            continue;
+        }
+        let after = tag[pos..].trim_start();
+        if let Some(first) = after.as_bytes().first().copied() {
+            if first == b'"' || first == b'\'' {
+                let quote = first as char;
+                if let Some(end) = after[1..].find(quote) {
+                    let val = after[1..1 + end].trim();
+                    if !val.is_empty() {
+                        return Some(val.to_string());
+                    }
+                }
+            } else {
+                let end = after
+                    .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+                    .unwrap_or(after.len());
+                let val = after[..end].trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Resolved dual-stack navigation decision produced from an omnibox or link URI.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DualStackRoute {
@@ -33,6 +138,8 @@ pub struct DualStackRoute {
     pub security_badge: SecurityBadge,
     pub allows_vibescript_host: bool,
     pub is_solid_resource: bool,
+    #[serde(default)]
+    pub native_world: Option<NativeWorldDeclaration>,
 }
 
 /// Normalizes raw omnibox text into a canonical URI without silently downgrading Qualia/Solid schemes.
@@ -107,6 +214,16 @@ impl DualStackRouter {
         raw_input: &str,
         content_type: Option<&str>,
     ) -> Result<DualStackRoute, RoutingError> {
+        self.resolve_with_html(raw_input, content_type, None)
+    }
+
+    /// Resolves a URI with optional fetched HTML for declarative `<canvas id="native-world">` discovery.
+    pub fn resolve_with_html(
+        &self,
+        raw_input: &str,
+        content_type: Option<&str>,
+        html: Option<&str>,
+    ) -> Result<DualStackRoute, RoutingError> {
         let normalized = normalize_omnibox_input(raw_input)?;
         let parsed = Url::parse(&normalized)
             .map_err(|e| RoutingError::InvalidUrl(format!("{normalized}: {e}")))?;
@@ -139,6 +256,7 @@ impl DualStackRouter {
                 security_badge: SecurityBadge::QualiaHumanCentric,
                 allows_vibescript_host: true,
                 is_solid_resource: false,
+                native_world: None,
             });
         }
 
@@ -150,16 +268,14 @@ impl DualStackRouter {
                 security_badge: SecurityBadge::SolidPodAuthenticated,
                 allows_vibescript_host: false,
                 is_solid_resource: true,
+                native_world: None,
             });
         }
 
         if matches!(scheme.as_str(), "http" | "https" | "file") {
-            let host_lower = parsed.host_str().unwrap_or("").to_ascii_lowercase();
-            // Detect Webizen 3D Living World web origins (e.g., webizen.au / *.webizen.au)
-            // so they boot natively in the 3D Etalon World Viewport while keeping HTTPS sandbox isolation.
-            if (host_lower == "webizen.au" || host_lower.ends_with(".webizen.au"))
-                && !path_lower.ends_with(".html")
-            {
+            // Declarative native Webizen world detection from HTML `<canvas id="native-world" ...>`
+            // (zero hostname hardcoding: works for webizen.au, localhost, or any custom Webizen host).
+            if let Some(decl) = html.and_then(detect_native_world_in_html) {
                 return Ok(DualStackRoute {
                     normalized_uri: parsed.to_string(),
                     tab_kind: TabKind::World3D,
@@ -167,6 +283,7 @@ impl DualStackRouter {
                     security_badge: SecurityBadge::QualiaHumanCentric,
                     allows_vibescript_host: false,
                     is_solid_resource: false,
+                    native_world: Some(decl),
                 });
             }
 
@@ -182,6 +299,7 @@ impl DualStackRouter {
                 security_badge: badge,
                 allows_vibescript_host: false,
                 is_solid_resource: false,
+                native_world: None,
             });
         }
 
@@ -203,6 +321,44 @@ mod tests {
         assert_eq!(route.surface_kind, ViewportSurfaceKind::Chora2dEtalon);
         assert_eq!(route.security_badge, SecurityBadge::TraditionalTls);
         assert!(!route.allows_vibescript_host);
+        assert!(route.native_world.is_none());
+    }
+
+    #[test]
+    fn detects_declarative_native_world_on_any_origin_without_hostname_hardcoding() {
+        let router = DualStackRouter::new();
+        // Without HTML inspection, even webizen.au starts as standard Web2D until discovered.
+        let initial = router.resolve("https://webizen.au/", None).unwrap();
+        assert_eq!(initial.tab_kind, TabKind::Web2D);
+
+        // With declarative `<canvas id="native-world" ...>` HTML on ANY host (e.g. 127.0.0.1),
+        // it promotes cleanly to native 3D Etalon World viewport.
+        let html = r#"<!doctype html><html><body>
+            <canvas id="native-world" data-env-version="0.0.3.4+r7"
+              data-boot-vibe="/realms/public-construct.vibe"
+              data-boot-q42="/data/ewm/realms/public-construct.q42"
+              data-hmc-zone="/poiesis/community-grounds-kit/dist/zones/community-grounds.hmc"
+              data-place-uri="qualia://construct/webizen/field-studio/riparian-creek"></canvas>
+        </body></html>"#;
+        let detected = router
+            .resolve_with_html("http://127.0.0.1:8080/", Some("text/html"), Some(html))
+            .unwrap();
+        assert_eq!(detected.tab_kind, TabKind::World3D);
+        assert_eq!(detected.surface_kind, ViewportSurfaceKind::Webizen3dEtalon);
+        assert!(!detected.allows_vibescript_host);
+        let decl = detected.native_world.expect("native world declaration");
+        assert_eq!(
+            decl.boot_vibe.as_deref(),
+            Some("/realms/public-construct.vibe")
+        );
+        assert_eq!(
+            decl.boot_q42.as_deref(),
+            Some("/data/ewm/realms/public-construct.q42")
+        );
+        assert_eq!(
+            decl.hmc_zone.as_deref(),
+            Some("/poiesis/community-grounds-kit/dist/zones/community-grounds.hmc")
+        );
     }
 
     #[test]

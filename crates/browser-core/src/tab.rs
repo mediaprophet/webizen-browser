@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::router::{DualStackRoute, DualStackRouter, RoutingError};
+use crate::router::{DualStackRoute, DualStackRouter, NativeWorldDeclaration, RoutingError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TabId(pub u64);
@@ -33,6 +33,13 @@ pub enum SecurityBadge {
     SolidPodAuthenticated,
 }
 
+/// Explicit per-tab user engine override (`Native 3D` <-> `Web / WASM`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EngineOverride {
+    Native3D,
+    WebWasm,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NavigationEntry {
     pub uri: String,
@@ -48,6 +55,8 @@ pub struct TabSnapshot {
     pub kind: TabKind,
     pub surface_kind: ViewportSurfaceKind,
     pub security_badge: SecurityBadge,
+    pub native_world: Option<NativeWorldDeclaration>,
+    pub engine_override: Option<EngineOverride>,
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub loading: bool,
@@ -60,6 +69,7 @@ struct TabState {
     history: Vec<NavigationEntry>,
     cursor: usize,
     loading: bool,
+    engine_override: Option<EngineOverride>,
 }
 
 impl TabState {
@@ -67,15 +77,29 @@ impl TabState {
         &self.history[self.cursor]
     }
 
+    fn effective_kind_and_surface(&self) -> (TabKind, ViewportSurfaceKind) {
+        let entry = self.current();
+        match self.engine_override {
+            Some(EngineOverride::Native3D) => {
+                (TabKind::World3D, ViewportSurfaceKind::Webizen3dEtalon)
+            }
+            Some(EngineOverride::WebWasm) => (TabKind::Web2D, ViewportSurfaceKind::Chora2dEtalon),
+            None => (entry.route.tab_kind, entry.route.surface_kind),
+        }
+    }
+
     fn snapshot(&self, active: bool) -> TabSnapshot {
         let entry = self.current();
+        let (kind, surface_kind) = self.effective_kind_and_surface();
         TabSnapshot {
             id: self.id,
             title: entry.title.clone(),
             uri: entry.uri.clone(),
-            kind: entry.route.tab_kind,
-            surface_kind: entry.route.surface_kind,
+            kind,
+            surface_kind,
             security_badge: entry.route.security_badge,
+            native_world: entry.route.native_world.clone(),
+            engine_override: self.engine_override,
             can_go_back: self.cursor > 0,
             can_go_forward: self.cursor + 1 < self.history.len(),
             loading: self.loading,
@@ -125,6 +149,7 @@ impl TabManager {
             history: vec![entry],
             cursor: 0,
             loading: true,
+            engine_override: None,
         });
         self.active_tab = Some(id);
         Ok(id)
@@ -155,7 +180,37 @@ impl TabManager {
         });
         tab.cursor = tab.history.len() - 1;
         tab.loading = true;
+        tab.engine_override = None;
         Ok(tab.snapshot(self.active_tab == Some(id)))
+    }
+
+    /// Promotes a tab whose fetched HTML declared `<canvas id="native-world" ...>` to `World3D`
+    /// unless the user explicitly pinned `EngineOverride::WebWasm`.
+    pub fn promote_native_world(
+        &mut self,
+        id: TabId,
+        decl: NativeWorldDeclaration,
+    ) -> Option<TabSnapshot> {
+        let active = self.active_tab == Some(id);
+        let tab = self.tabs.iter_mut().find(|t| t.id == id)?;
+        let entry = &mut tab.history[tab.cursor];
+        entry.route.native_world = Some(decl);
+        entry.route.tab_kind = TabKind::World3D;
+        entry.route.surface_kind = ViewportSurfaceKind::Webizen3dEtalon;
+        entry.route.security_badge = SecurityBadge::QualiaHumanCentric;
+        Some(tab.snapshot(active))
+    }
+
+    /// Toggles the tab seamlessly between `Native 3D` and `Web / WASM` execution modes.
+    pub fn toggle_engine_mode(&mut self, id: TabId) -> Option<TabSnapshot> {
+        let active = self.active_tab == Some(id);
+        let tab = self.tabs.iter_mut().find(|t| t.id == id)?;
+        let (cur_kind, _) = tab.effective_kind_and_surface();
+        tab.engine_override = match cur_kind {
+            TabKind::World3D | TabKind::HybridSpatialWeb => Some(EngineOverride::WebWasm),
+            TabKind::Web2D => Some(EngineOverride::Native3D),
+        };
+        Some(tab.snapshot(active))
     }
 
     pub fn go_back(&mut self, id: TabId) -> Option<TabSnapshot> {
@@ -164,6 +219,7 @@ impl TabManager {
         if tab.cursor > 0 {
             tab.cursor -= 1;
             tab.loading = true;
+            tab.engine_override = None;
             return Some(tab.snapshot(active));
         }
         None
@@ -175,6 +231,7 @@ impl TabManager {
         if tab.cursor + 1 < tab.history.len() {
             tab.cursor += 1;
             tab.loading = true;
+            tab.engine_override = None;
             return Some(tab.snapshot(active));
         }
         None
@@ -266,5 +323,35 @@ mod tests {
         let back = mgr.go_back(t1).expect("back to 3d");
         assert_eq!(back.kind, TabKind::World3D);
         assert!(back.can_go_forward);
+    }
+
+    #[test]
+    fn promotes_declarative_native_world_and_toggles_between_native_3d_and_web_wasm() {
+        let mut mgr = TabManager::new();
+        let t = mgr.open_tab("http://127.0.0.1:8080/").unwrap();
+        assert_eq!(mgr.active_snapshot().unwrap().kind, TabKind::Web2D);
+
+        let promoted = mgr
+            .promote_native_world(
+                t,
+                NativeWorldDeclaration {
+                    boot_vibe: Some("/realms/public-construct.vibe".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(promoted.kind, TabKind::World3D);
+        assert!(promoted.native_world.is_some());
+
+        let switched_wasm = mgr.toggle_engine_mode(t).unwrap();
+        assert_eq!(switched_wasm.kind, TabKind::Web2D);
+        assert_eq!(switched_wasm.engine_override, Some(EngineOverride::WebWasm));
+
+        let switched_native = mgr.toggle_engine_mode(t).unwrap();
+        assert_eq!(switched_native.kind, TabKind::World3D);
+        assert_eq!(
+            switched_native.engine_override,
+            Some(EngineOverride::Native3D)
+        );
     }
 }

@@ -9,7 +9,11 @@
 pub mod router;
 pub mod tab;
 
-pub use router::{DualStackRoute, DualStackRouter, RoutingError, normalize_omnibox_input};
+pub use router::{
+    DualStackRoute, DualStackRouter, NativeWorldDeclaration, RoutingError,
+    detect_native_world_in_html, normalize_omnibox_input,
+};
 pub use tab::{
-    NavigationEntry, SecurityBadge, TabId, TabKind, TabManager, TabSnapshot, ViewportSurfaceKind,
+    EngineOverride, NavigationEntry, SecurityBadge, TabId, TabKind, TabManager, TabSnapshot,
+    ViewportSurfaceKind,
 };
