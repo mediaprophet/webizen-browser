@@ -85,6 +85,12 @@ pub struct WorkerRenderRequest {
     pub scroll_y: f32,
     pub zoom: f32,
     pub frame_out_path: Option<String>,
+    #[serde(default)]
+    pub click: Option<(f32, f32)>,
+    #[serde(default)]
+    pub text_input: Option<String>,
+    #[serde(default)]
+    pub key_action: Option<String>,
 }
 
 /// Interactive hyperlink bounding box returned by `chora-2d-worker`.
@@ -107,7 +113,19 @@ pub struct Chora2dDocumentStatus {
     pub display_items: usize,
     pub scripts_evaluated: usize,
     #[serde(default)]
+    pub modules_evaluated: usize,
+    #[serde(default)]
     pub stylesheets_loaded: usize,
+    #[serde(default)]
+    pub images_decoded: usize,
+    #[serde(default)]
+    pub canvases_rendered: usize,
+    #[serde(default)]
+    pub form_controls_count: usize,
+    #[serde(default)]
+    pub focused_control: Option<u64>,
+    #[serde(default)]
+    pub submitted_url: Option<String>,
     pub frame_width: u32,
     pub frame_height: u32,
     pub frame_written: bool,
@@ -211,6 +229,9 @@ pub struct Chora2dViewportDelegate {
     frame_rgba: Option<(u32, u32, Vec<u8>)>,
     links: Vec<LinkHitBox>,
     hovered_link: Option<String>,
+    pending_click: Option<(f32, f32)>,
+    pending_text_input: Option<String>,
+    pending_key_action: Option<String>,
     gpu_needs_upload: bool,
     gpu_state: Option<BlitGpuState>,
 }
@@ -235,6 +256,9 @@ impl Chora2dViewportDelegate {
             frame_rgba: None,
             links: Vec::new(),
             hovered_link: None,
+            pending_click: None,
+            pending_text_input: None,
+            pending_key_action: None,
             gpu_needs_upload: false,
             gpu_state: None,
         }
@@ -302,6 +326,9 @@ impl Chora2dViewportDelegate {
             scroll_y: self.scroll_y,
             zoom: self.zoom,
             frame_out_path: Some(self.frame_file_path.display().to_string()),
+            click: self.pending_click.take(),
+            text_input: self.pending_text_input.take(),
+            key_action: self.pending_key_action.take(),
         };
 
         if self.worker.is_none()
@@ -344,6 +371,12 @@ impl Chora2dViewportDelegate {
                         self.frame_rgba = Some((parsed.frame_width, parsed.frame_height, bytes));
                         self.gpu_needs_upload = true;
                     }
+                }
+                if let Some(next_url) = &parsed.submitted_url {
+                    self.current_url = next_url.clone();
+                    self.current_html = None;
+                    self.scroll_y = 0.0;
+                    self.dirty = true;
                 }
                 self.links = parsed.links.clone();
                 status = parsed;
@@ -610,6 +643,31 @@ impl EtalonSurfaceDelegate for Chora2dViewportDelegate {
                     self.scroll_y = 0.0;
                     self.hovered_link = None;
                     self.dirty = true;
+                } else {
+                    self.pending_click = Some((ptr.element.x, ptr.element.y));
+                    self.dirty = true;
+                }
+            }
+            UiEvent::KeyDown(key_ev) => {
+                if let Some(txt) = &key_ev.text
+                    && !txt.is_empty()
+                    && !txt.chars().all(|c| c.is_control())
+                {
+                    let entry = self.pending_text_input.get_or_insert_with(String::new);
+                    entry.push_str(txt);
+                    self.dirty = true;
+                } else {
+                    let key_name = format!("{:?}", key_ev.key);
+                    if key_name.contains("Backspace") {
+                        self.pending_key_action = Some("Backspace".to_string());
+                        self.dirty = true;
+                    } else if key_name.contains("Enter") {
+                        self.pending_key_action = Some("Enter".to_string());
+                        self.dirty = true;
+                    } else if key_name.contains("Tab") {
+                        self.pending_key_action = Some("Tab".to_string());
+                        self.dirty = true;
+                    }
                 }
             }
             _ => {}

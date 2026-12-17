@@ -12,3 +12,4 @@
 *.redb
 *.q42
 *.tmp
+workers/*/target/
