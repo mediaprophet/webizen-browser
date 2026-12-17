@@ -213,7 +213,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 const MESH_3D_WGSL: &str = r#"
 struct MeshUniforms {
     view_proj: mat4x4<f32>,
+    // xyz = camera eye world pos, w = elapsed time (seconds)
     camera_pos: vec4<f32>,
+    // xyz = sun direction, w = sun elevation
     light_dir: vec4<f32>,
 };
 
@@ -224,6 +226,9 @@ struct VsIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) color: vec4<f32>,
+    @location(3) uv: vec2<f32>,
+    // [metallic, roughness, emissive, surface_kind]
+    @location(4) pbr: vec4<f32>,
 };
 
 struct VsOut {
@@ -231,31 +236,100 @@ struct VsOut {
     @location(0) world_pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) color: vec4<f32>,
+    @location(3) uv: vec2<f32>,
+    @location(4) pbr: vec4<f32>,
 };
 
 @vertex
 fn vs_mesh(in: VsIn) -> VsOut {
     var out: VsOut;
-    out.clip_pos = mu.view_proj * vec4<f32>(in.position, 1.0);
-    out.world_pos = in.position;
+    var pos = in.position;
+    let t = mu.camera_pos.w;
+    // Gentle animated river ripple displacement on water surface (surface_kind == 1.0)
+    if (in.pbr.w > 0.5 && in.pbr.w < 1.5) {
+        pos.y += sin(pos.x * 4.5 + t * 2.2) * 0.012 + cos(pos.z * 5.2 - t * 1.8) * 0.010;
+    }
+    out.clip_pos = mu.view_proj * vec4<f32>(pos, 1.0);
+    out.world_pos = pos;
     out.normal = normalize(in.normal);
     out.color = in.color;
+    out.uv = in.uv;
+    out.pbr = in.pbr;
     return out;
 }
 
 @fragment
 fn fs_mesh(in: VsOut) -> @location(0) vec4<f32> {
-    let n = normalize(in.normal);
+    let t = mu.camera_pos.w;
     let l = normalize(mu.light_dir.xyz);
     let v = normalize(mu.camera_pos.xyz - in.world_pos);
-    let ndl = max(dot(n, l), 0.0);
-    let hemi = 0.28 + 0.22 * (n.y * 0.5 + 0.5);
+    let surface_kind = in.pbr.w;
+
+    // 1. Atmospheric Sky Dome (surface_kind == 2.0)
+    if (surface_kind > 1.5) {
+        let dir = normalize(in.world_pos - mu.camera_pos.xyz);
+        let elev = clamp(dir.y, 0.0, 1.0);
+        let horizon = vec3<f32>(0.68, 0.80, 0.92);
+        let zenith = vec3<f32>(0.14, 0.34, 0.68);
+        let sun_dot = max(dot(dir, l), 0.0);
+        let sun_disc = pow(sun_dot, 96.0) * vec3<f32>(1.4, 1.25, 0.95)
+            + pow(sun_dot, 8.0) * vec3<f32>(0.25, 0.18, 0.10);
+        let sky = mix(horizon, zenith, pow(elev, 0.55)) + sun_disc;
+        return vec4<f32>(sky, 1.0);
+    }
+
+    // 2. Animated Reflective River Water (surface_kind == 1.0)
+    var n = normalize(in.normal);
+    var albedo = in.color.rgb;
+    var metallic = clamp(in.pbr.x, 0.0, 1.0);
+    var roughness = clamp(in.pbr.y, 0.04, 1.0);
+    let emissive = in.pbr.z;
+
+    if (surface_kind > 0.5 && surface_kind < 1.5) {
+        let wx = sin(in.world_pos.x * 7.0 + t * 2.6) * 0.08 + cos(in.world_pos.z * 9.5 - t * 2.1) * 0.06;
+        let wz = cos(in.world_pos.x * 6.0 - t * 1.9) * 0.07 + sin(in.world_pos.z * 8.0 + t * 2.4) * 0.06;
+        n = normalize(vec3<f32>(n.x + wx, max(n.y, 0.7), n.z + wz));
+        let ndv_w = max(dot(n, v), 0.0);
+        let fresnel_w = 0.04 + 0.96 * pow(1.0 - ndv_w, 4.0);
+        let deep_water = vec3<f32>(0.05, 0.24, 0.36);
+        let sky_refl = vec3<f32>(0.55, 0.76, 0.94);
+        albedo = mix(deep_water, sky_refl, fresnel_w * 0.72);
+        roughness = 0.08;
+        metallic = 0.05;
+    }
+
+    // 3. Physically Based Cook-Torrance GGX Metallic-Roughness + Hemisphere IBL
     let h = normalize(l + v);
-    let spec = pow(max(dot(n, h), 0.0), 28.0) * 0.18;
-    let fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.22;
-    let lit = in.color.rgb * (hemi + ndl * 0.85)
-        + vec3<f32>(1.0, 0.96, 0.88) * spec
-        + vec3<f32>(0.22, 0.78, 0.98) * fresnel;
+    let ndl = max(dot(n, l), 0.0);
+    let ndv = max(dot(n, v), 0.001);
+    let ndh = max(dot(n, h), 0.0);
+    let hdv = max(dot(h, v), 0.0);
+
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - hdv, 5.0);
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let denom_d = ndh * ndh * (a2 - 1.0) + 1.0;
+    let d_ggx = a2 / max(3.14159265 * denom_d * denom_d, 0.0001);
+    let k = (roughness + 1.0) * (roughness + 1.0) * 0.125;
+    let g_v = ndv / (ndv * (1.0 - k) + k);
+    let g_l = ndl / (ndl * (1.0 - k) + k);
+    let spec = (d_ggx * g_v * g_l * fresnel) / max(4.0 * ndv * ndl, 0.001);
+
+    let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic);
+    let sun_radiance = vec3<f32>(1.15, 1.08, 0.96);
+    let direct = (kd * albedo / 3.14159265 + spec) * sun_radiance * ndl * 2.2;
+
+    // Hemisphere sky/ground IBL ambient
+    let sky_ibl = vec3<f32>(0.38, 0.52, 0.72);
+    let ground_ibl = vec3<f32>(0.22, 0.20, 0.16);
+    let ibl = mix(ground_ibl, sky_ibl, n.y * 0.5 + 0.5) * albedo * (1.0 - metallic * 0.5);
+
+    // Distance atmospheric aerial perspective
+    let dist = length(mu.camera_pos.xyz - in.world_pos);
+    let fog_t = clamp((dist - 12.0) / 36.0, 0.0, 0.55);
+    let fog_col = vec3<f32>(0.52, 0.68, 0.84);
+    let lit = mix(ibl + direct + albedo * emissive, fog_col, fog_t);
     return vec4<f32>(lit, in.color.a);
 }
 "#;
@@ -353,6 +427,14 @@ pub fn validate_10d_holographic_v2(bytes: &[u8]) -> Result<Validated10dMetadata,
     })
 }
 
+/// Active 3D XYZ gizmo drag axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GizmoAxis {
+    X,
+    Y,
+    Z,
+}
+
 #[derive(Clone, Debug)]
 pub enum Webizen3dCommand {
     LoadWorldUri(String),
@@ -368,12 +450,17 @@ pub enum Webizen3dCommand {
     SetScene(RenderScene),
     OrbitDelta { yaw_rad: f32, pitch_rad: f32 },
     DollyDelta(f32),
+    MoveCamera { forward: f32, right: f32, up: f32 },
+    TeleportRealm(String),
+    EvalVibeRealm { realm_name: String, source: String },
+    DragSelectedGizmo { axis: GizmoAxis, delta: f32 },
     ResetCamera,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Webizen3dStatus {
     pub world_uri: String,
+    pub active_realm: String,
     pub holo_validated: bool,
     pub holo_version: u32,
     pub holo_sections: usize,
@@ -386,10 +473,13 @@ pub struct Webizen3dStatus {
     pub stream_total: usize,
     pub selected_semantic_id: Option<u64>,
     pub selected_node_label: Option<String>,
+    pub selected_node_pos: Option<[f32; 3]>,
+    pub camera_target: [f32; 3],
     pub camera_yaw: f32,
     pub camera_pitch: f32,
     pub camera_distance: f32,
     pub sim_tick: u64,
+    pub vibe_eval_summary: Option<String>,
     pub last_error: Option<String>,
 }
 
@@ -529,20 +619,24 @@ pub fn build_webizen_au_living_world_scene() -> RenderScene {
 pub struct Webizen3dViewportDelegate {
     handle: Webizen3dViewportHandle,
     world_uri: String,
+    active_realm: String,
     scene: RenderScene,
     holo_meta: Option<Validated10dMetadata>,
     clock: FixedStepClock,
     sim_tick: u64,
     time_s: f32,
+    camera_target: [f32; 3],
     camera_yaw: f32,
     camera_pitch: f32,
     camera_distance: f32,
     auto_rotate: bool,
     dragging: bool,
+    active_gizmo_axis: Option<GizmoAxis>,
     last_pointer: Option<(f32, f32)>,
     last_viewport_size: (f32, f32),
     selected_semantic_id: Option<u64>,
     selected_node_label: Option<String>,
+    vibe_eval_summary: Option<String>,
     last_error: Option<String>,
     terrain_mesh: DecodedMesh10d,
     loaded_meshes: Vec<LoadedAssetMesh>,
@@ -572,20 +666,24 @@ impl Webizen3dViewportDelegate {
         let delegate = Self {
             handle,
             world_uri: initial_uri,
+            active_realm: "field-studio".to_string(),
             scene,
             holo_meta,
             clock: FixedStepClock::new(Duration::from_millis(16)),
             sim_tick: 0,
             time_s: 0.0,
+            camera_target: [0.0, -0.35, 0.0],
             camera_yaw: 0.45,
             camera_pitch: 0.34,
             camera_distance: 5.2,
             auto_rotate: true,
             dragging: false,
+            active_gizmo_axis: None,
             last_pointer: None,
             last_viewport_size: (1366.0, 696.0),
             selected_semantic_id: None,
             selected_node_label: None,
+            vibe_eval_summary: None,
             last_error: None,
             terrain_mesh,
             loaded_meshes: Vec::new(),
@@ -700,13 +798,109 @@ impl Webizen3dViewportDelegate {
                 Webizen3dCommand::DollyDelta(delta) => {
                     self.camera_distance = (self.camera_distance + delta).clamp(1.6, 18.0);
                 }
+                Webizen3dCommand::MoveCamera { forward, right, up } => {
+                    self.move_camera_grounded(forward, right, up);
+                }
+                Webizen3dCommand::TeleportRealm(realm) => {
+                    self.teleport_to_realm(&realm);
+                }
+                Webizen3dCommand::EvalVibeRealm { realm_name, source } => {
+                    match evaluate_vibe_realm_script(&source) {
+                        Ok(summary) => {
+                            self.active_realm = realm_name;
+                            self.vibe_eval_summary = Some(summary);
+                            self.last_error = None;
+                        }
+                        Err(e) => {
+                            self.last_error = Some(format!("VibeScript realm error: {e}"));
+                        }
+                    }
+                }
+                Webizen3dCommand::DragSelectedGizmo { axis, delta } => {
+                    self.apply_gizmo_drag(axis, delta);
+                }
                 Webizen3dCommand::ResetCamera => {
+                    self.camera_target = [0.0, -0.35, 0.0];
                     self.camera_yaw = 0.35;
                     self.camera_pitch = 0.24;
                     self.camera_distance = 4.1;
                 }
             }
         }
+    }
+
+    /// Moves the camera target in camera-relative XZ + Y space with terrain height clamping.
+    pub fn move_camera_grounded(&mut self, forward: f32, right: f32, up: f32) {
+        self.auto_rotate = false;
+        let sin_y = self.camera_yaw.sin();
+        let cos_y = self.camera_yaw.cos();
+        let fwd_x = -sin_y;
+        let fwd_z = -cos_y;
+        let right_x = cos_y;
+        let right_z = -sin_y;
+        self.camera_target[0] =
+            (self.camera_target[0] + fwd_x * forward + right_x * right).clamp(-7.0, 7.0);
+        self.camera_target[2] =
+            (self.camera_target[2] + fwd_z * forward + right_z * right).clamp(-7.0, 7.0);
+        let floor_y = terrain_height_at(self.camera_target[0], self.camera_target[2]) + 0.15;
+        self.camera_target[1] = (self.camera_target[1] + up).clamp(floor_y, 8.0);
+        self.sync_status();
+    }
+
+    /// Teleports the camera to a named Webizen realm (`field-studio`, `community-grounds`, `earth-solar-orbit`).
+    pub fn teleport_to_realm(&mut self, realm: &str) {
+        self.auto_rotate = false;
+        let lower = realm.trim().to_ascii_lowercase();
+        self.active_realm = lower.clone();
+        match lower.as_str() {
+            "field-studio" | "cotter-bend" => {
+                self.camera_target = [-1.55, terrain_height_at(-1.55, 0.55) + 0.45, 0.55];
+                self.camera_distance = 3.8;
+                self.camera_pitch = 0.28;
+            }
+            "community-grounds" | "murrumbidgee-valley" => {
+                self.camera_target = [1.55, terrain_height_at(1.55, 0.65) + 0.45, 0.65];
+                self.camera_distance = 4.2;
+                self.camera_pitch = 0.25;
+            }
+            "earth-solar-orbit" | "orbital" => {
+                self.camera_target = [0.0, 1.35, -0.75];
+                self.camera_distance = 7.5;
+                self.camera_pitch = 0.48;
+            }
+            _ => {
+                self.camera_target = [0.0, -0.35, 0.0];
+                self.camera_distance = 4.8;
+            }
+        }
+        self.sync_status();
+    }
+
+    /// Translates the currently selected 3D node or placed `.10d` asset along the given XYZ gizmo axis.
+    pub fn apply_gizmo_drag(&mut self, axis: GizmoAxis, delta: f32) {
+        let Some(label) = self.selected_node_label.clone() else {
+            return;
+        };
+        let d = delta.clamp(-2.5, 2.5);
+        if let Some(node) = self.scene.nodes.iter_mut().find(|n| n.id == label) {
+            match axis {
+                GizmoAxis::X => node.position.x += f64::from(d),
+                GizmoAxis::Y => node.position.y += f64::from(d),
+                GizmoAxis::Z => node.position.z += f64::from(d),
+            }
+        }
+        if let Some(mesh) = self.loaded_meshes.iter_mut().find(|m| m.id == label) {
+            match axis {
+                GizmoAxis::X => mesh.position[0] += d,
+                GizmoAxis::Y => {
+                    mesh.position[1] = (mesh.position[1] + d)
+                        .max(terrain_height_at(mesh.position[0], mesh.position[2]))
+                }
+                GizmoAxis::Z => mesh.position[2] += d,
+            }
+        }
+        self.mesh_dirty = true;
+        self.sync_status();
     }
 
     fn project_point(&self, p: &ScenePoint, width: f32, height: f32) -> (f32, f32, f32) {
@@ -768,19 +962,19 @@ impl Webizen3dViewportDelegate {
         let sy = self.camera_yaw.sin();
         let cp = self.camera_pitch.cos();
         let sp = self.camera_pitch.sin();
+        let target = self.camera_target;
         let eye = [
-            sy * self.camera_distance * cp,
-            sp * self.camera_distance + 0.35,
-            cy * self.camera_distance * cp,
+            target[0] + sy * self.camera_distance * cp,
+            (target[1] + sp * self.camera_distance + 0.7).max(terrain_height_at(target[0], target[2]) + 0.25),
+            target[2] + cy * self.camera_distance * cp,
         ];
-        let target = [0.0f32, -0.35, 0.0];
         let view = look_at_rh(eye, target, [0.0, 1.0, 0.0]);
-        let proj = perspective_rh(52.0f32.to_radians(), aspect, 0.1, 80.0);
+        let proj = perspective_rh(52.0f32.to_radians(), aspect, 0.1, 120.0);
         let view_proj = mat4_mul(proj, view);
         MeshUniforms {
             view_proj,
-            camera_pos: [eye[0], eye[1], eye[2], 1.0],
-            light_dir: [0.55, 0.82, 0.42, 0.0],
+            camera_pos: [eye[0], eye[1], eye[2], self.time_s],
+            light_dir: [0.55, 0.82, 0.42, 0.65],
         }
     }
 
@@ -792,8 +986,17 @@ impl Webizen3dViewportDelegate {
                 (false, 0, 0, 0)
             };
 
+        let selected_node_pos = self.selected_node_label.as_ref().and_then(|lbl| {
+            self.scene
+                .nodes
+                .iter()
+                .find(|n| &n.id == lbl)
+                .map(|n| [n.position.x as f32, n.position.y as f32, n.position.z as f32])
+        });
+
         let status = Webizen3dStatus {
             world_uri: self.world_uri.clone(),
+            active_realm: self.active_realm.clone(),
             holo_validated,
             holo_version,
             holo_sections,
@@ -806,10 +1009,13 @@ impl Webizen3dViewportDelegate {
             stream_total: self.stream_total,
             selected_semantic_id: self.selected_semantic_id,
             selected_node_label: self.selected_node_label.clone(),
+            selected_node_pos,
+            camera_target: self.camera_target,
             camera_yaw: self.camera_yaw,
             camera_pitch: self.camera_pitch,
             camera_distance: self.camera_distance,
             sim_tick: self.sim_tick,
+            vibe_eval_summary: self.vibe_eval_summary.clone(),
             last_error: self.last_error.clone(),
         };
 
@@ -959,6 +1165,16 @@ impl EtalonSurfaceDelegate for Webizen3dViewportDelegate {
                             offset: 24,
                             shader_location: 2,
                         },
+                        etalon::VertexAttribute {
+                            format: etalon::VertexFormat::Float32x2,
+                            offset: 40,
+                            shader_location: 3,
+                        },
+                        etalon::VertexAttribute {
+                            format: etalon::VertexFormat::Float32x4,
+                            offset: 48,
+                            shader_location: 4,
+                        },
                     ],
                 })],
             },
@@ -1044,6 +1260,7 @@ impl EtalonSurfaceDelegate for Webizen3dViewportDelegate {
         if self.mesh_dirty {
             let mut all_verts = Vec::new();
             let mut all_indices = Vec::new();
+            mesh_10d::append_sky_dome(&mut all_verts, &mut all_indices, 48.0);
             if self.streamed_world_assets.is_empty() {
                 append_transformed_mesh(
                     &mut all_verts,
@@ -1318,15 +1535,50 @@ impl EtalonSurfaceDelegate for Webizen3dViewportDelegate {
                 if let Some((lx, ly)) = self.last_pointer {
                     let dx = x - lx;
                     let dy = y - ly;
-                    self.camera_yaw += dx * 0.008;
-                    self.camera_pitch = (self.camera_pitch + dy * 0.006).clamp(-1.1, 1.1);
+                    if let Some(axis) = self.active_gizmo_axis {
+                        let delta = match axis {
+                            GizmoAxis::X => dx * 0.015,
+                            GizmoAxis::Y => -dy * 0.015,
+                            GizmoAxis::Z => dy * 0.015,
+                        };
+                        self.apply_gizmo_drag(axis, delta);
+                    } else {
+                        self.camera_yaw += dx * 0.008;
+                        self.camera_pitch = (self.camera_pitch + dy * 0.006).clamp(-1.1, 1.1);
+                    }
                 }
                 self.last_pointer = Some((x, y));
                 self.sync_status();
             }
             UiEvent::PointerUp(_) => {
                 self.dragging = false;
+                self.active_gizmo_axis = None;
                 self.last_pointer = None;
+            }
+            UiEvent::KeyDown(key_ev) => {
+                let txt = key_ev.text.as_deref().unwrap_or("").to_ascii_lowercase();
+                let step = 0.28_f32;
+                match txt.as_str() {
+                    "w" => self.move_camera_grounded(step, 0.0, 0.0),
+                    "s" => self.move_camera_grounded(-step, 0.0, 0.0),
+                    "a" => self.move_camera_grounded(0.0, -step, 0.0),
+                    "d" => self.move_camera_grounded(0.0, step, 0.0),
+                    "e" => self.move_camera_grounded(0.0, 0.0, step),
+                    "q" => self.move_camera_grounded(0.0, 0.0, -step),
+                    "x" if self.selected_node_label.is_some() => {
+                        self.active_gizmo_axis = Some(GizmoAxis::X);
+                    }
+                    "y" if self.selected_node_label.is_some() => {
+                        self.active_gizmo_axis = Some(GizmoAxis::Y);
+                    }
+                    "z" if self.selected_node_label.is_some() => {
+                        self.active_gizmo_axis = Some(GizmoAxis::Z);
+                    }
+                    "1" => self.teleport_to_realm("field-studio"),
+                    "2" => self.teleport_to_realm("community-grounds"),
+                    "3" => self.teleport_to_realm("earth-solar-orbit"),
+                    _ => {}
+                }
             }
             _ => {}
         }
@@ -1658,6 +1910,22 @@ impl EtalonSurfaceDelegate for Animated3dIconDelegate {
     }
 }
 
+/// Evaluates a `.vibe` world/realm cell/expression using QualiaDB's canonical `vibe` engine.
+pub fn evaluate_vibe_realm_script(source: &str) -> Result<String, String> {
+    let trimmed = source.trim();
+    let cell_src = if trimmed.starts_with('=') {
+        trimmed.to_string()
+    } else {
+        format!("={trimmed}")
+    };
+    let mut host = vibe::LocalHost::default();
+    let mut env = vibe::Env::default();
+    match vibe::eval_cell(&cell_src, &mut host, &mut env) {
+        Ok(val) => Ok(format!("{val:?}")),
+        Err(diag) => Err(format!("{diag:?}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1679,5 +1947,37 @@ mod tests {
             picked,
             Some(semantic_id_for_label("qualia://chora/sanctuary-core"))
         );
+    }
+
+    #[test]
+    fn wasd_grounding_realm_teleport_gizmo_drag_and_vibe_realm_eval_work() {
+        let handle = Webizen3dViewportHandle::new();
+        let mut delegate =
+            Webizen3dViewportDelegate::new(handle.clone(), "https://webizen.au/".to_string());
+
+        // 1. WASD grounded movement clamps Y above terrain height
+        delegate.move_camera_grounded(0.5, 0.25, -50.0);
+        let floor = terrain_height_at(delegate.camera_target[0], delegate.camera_target[2]);
+        assert!(
+            delegate.camera_target[1] >= floor + 0.14,
+            "camera must clamp above terrain floor"
+        );
+
+        // 2. Realm teleport moves camera to Murrumbidgee Valley / Earth-Sun Orbit
+        delegate.teleport_to_realm("community-grounds");
+        assert_eq!(handle.status().active_realm, "community-grounds");
+        assert!((handle.status().camera_target[0] - 1.55).abs() < 0.01);
+
+        // 3. Interactive XYZ gizmo drag mutates selected node world coordinates
+        delegate.selected_node_label = Some("https://webizen.au/#living-world".to_string());
+        delegate.apply_gizmo_drag(GizmoAxis::X, 0.75);
+        delegate.apply_gizmo_drag(GizmoAxis::Y, 0.40);
+        let pos = handle.status().selected_node_pos.expect("selected node pos");
+        assert!((pos[0] - 0.75).abs() < 0.01);
+        assert!((pos[1] - 0.40).abs() < 0.01);
+
+        // 4. Real VibeScript realm evaluation via QualiaDB `vibe` crate
+        let eval_res = evaluate_vibe_realm_script("=42 + 8").expect("vibe eval");
+        assert!(eval_res.contains("50"), "unexpected vibe result: {eval_res}");
     }
 }

@@ -17,16 +17,45 @@ pub const HEADER_BYTE_SIZE: usize = 64;
 pub const SECTION_DESCRIPTOR_SIZE: usize = 24;
 pub const SECTION_TYPE_QUANTIZED_MESH: u8 = 1;
 pub const SECTION_TYPE_FIELD_SIDECAR: u8 = 8;
+pub const SECTION_TYPE_MATERIALS: u8 = 13;
+pub const SECTION_TYPE_TEXTURE_COORDINATES: u8 = 14;
 pub const MESH_MINI_HEADER_SIZE: usize = 40;
 pub const FLAG_U16_INDICES: u16 = 0x0001;
 
-/// GPU vertex for the Etalon 3D mesh pipeline.
+pub const SURFACE_KIND_PBR: f32 = 0.0;
+pub const SURFACE_KIND_WATER: f32 = 1.0;
+pub const SURFACE_KIND_SKY_DOME: f32 = 2.0;
+
+/// Decoded PBR material from `.10d` `SectionType::Materials (13)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecodedMaterial10d {
+    pub base_color: [f32; 4],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub emissive: f32,
+}
+
+impl Default for DecodedMaterial10d {
+    fn default() -> Self {
+        Self {
+            base_color: [0.85, 0.85, 0.85, 1.0],
+            metallic: 0.08,
+            roughness: 0.62,
+            emissive: 0.0,
+        }
+    }
+}
+
+/// GPU vertex for the Etalon 3D PBR mesh pipeline (64 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct MeshVertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
     pub color: [f32; 4],
+    pub uv: [f32; 2],
+    /// `[metallic, roughness, emissive, surface_kind]`
+    pub pbr: [f32; 4],
 }
 
 /// Decoded triangle mesh ready to upload to Etalon vertex/index buffers.
@@ -39,6 +68,96 @@ pub struct DecodedMesh10d {
     pub version: u16,
     pub section_count: usize,
     pub has_holo: bool,
+    pub has_materials: bool,
+    pub has_uvs: bool,
+    pub primary_material: DecodedMaterial10d,
+}
+
+fn parse_materials_section(payload: &[u8]) -> Option<DecodedMaterial10d> {
+    if payload.is_empty() {
+        return None;
+    }
+    if let Ok(text) = std::str::from_utf8(payload)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(text.trim())
+    {
+        let mat_obj = val
+            .as_array()
+            .and_then(|arr| arr.first())
+            .unwrap_or(&val);
+        let bc = mat_obj
+            .get("base_color")
+            .or_else(|| mat_obj.get("baseColorFactor"))
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                [
+                    a.first().and_then(|x| x.as_f64()).unwrap_or(0.85) as f32,
+                    a.get(1).and_then(|x| x.as_f64()).unwrap_or(0.85) as f32,
+                    a.get(2).and_then(|x| x.as_f64()).unwrap_or(0.85) as f32,
+                    a.get(3).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                ]
+            })
+            .unwrap_or([0.85, 0.85, 0.85, 1.0]);
+        let metallic = mat_obj
+            .get("metallic")
+            .or_else(|| mat_obj.get("metallicFactor"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.1) as f32;
+        let roughness = mat_obj
+            .get("roughness")
+            .or_else(|| mat_obj.get("roughnessFactor"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.55) as f32;
+        let emissive = mat_obj
+            .get("emissive")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as f32;
+        return Some(DecodedMaterial10d {
+            base_color: bc,
+            metallic: metallic.clamp(0.0, 1.0),
+            roughness: roughness.clamp(0.04, 1.0),
+            emissive: emissive.clamp(0.0, 4.0),
+        });
+    }
+    // Binary fallback: 6 packed f32s [r, g, b, a, metallic, roughness]
+    if payload.len() >= 24 {
+        let r = read_f32_le(payload, 0)?.clamp(0.0, 1.0);
+        let g = read_f32_le(payload, 4)?.clamp(0.0, 1.0);
+        let b = read_f32_le(payload, 8)?.clamp(0.0, 1.0);
+        let a = read_f32_le(payload, 12)?.clamp(0.0, 1.0);
+        let metallic = read_f32_le(payload, 16)?.clamp(0.0, 1.0);
+        let roughness = read_f32_le(payload, 20)?.clamp(0.04, 1.0);
+        return Some(DecodedMaterial10d {
+            base_color: [r, g, b, a],
+            metallic,
+            roughness,
+            emissive: 0.0,
+        });
+    }
+    None
+}
+
+fn parse_uvs_section(payload: &[u8], vertex_count: usize) -> Vec<[f32; 2]> {
+    if payload.len() >= vertex_count * 8 {
+        let mut out = Vec::with_capacity(vertex_count);
+        for v in 0..vertex_count {
+            let off = v * 8;
+            let u = read_f32_le(payload, off).unwrap_or(0.0);
+            let t = read_f32_le(payload, off + 4).unwrap_or(0.0);
+            out.push([u, t]);
+        }
+        return out;
+    }
+    if payload.len() >= vertex_count * 4 {
+        let mut out = Vec::with_capacity(vertex_count);
+        for v in 0..vertex_count {
+            let off = v * 4;
+            let u = read_u16_le(payload, off).unwrap_or(0) as f32 / 65535.0;
+            let t = read_u16_le(payload, off + 2).unwrap_or(0) as f32 / 65535.0;
+            out.push([u, t]);
+        }
+        return out;
+    }
+    Vec::new()
 }
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
@@ -94,6 +213,8 @@ pub fn decode_10d_mesh_from_bytes(
     }
 
     let mut mesh_payload: Option<&[u8]> = None;
+    let mut mat_payload: Option<&[u8]> = None;
+    let mut uv_payload: Option<&[u8]> = None;
     let mut has_holo = false;
 
     for i in 0..section_count {
@@ -104,12 +225,15 @@ pub fn decode_10d_mesh_from_bytes(
         if stype == SECTION_TYPE_FIELD_SIDECAR {
             has_holo = true;
         }
-        if stype == SECTION_TYPE_QUANTIZED_MESH {
-            let end = byte_offset
-                .checked_add(byte_length)
-                .ok_or("mesh section overflow")?;
-            if end <= slice.len() {
-                mesh_payload = Some(&slice[byte_offset..end]);
+        let end = byte_offset.checked_add(byte_length);
+        if let Some(end) = end
+            && end <= slice.len()
+        {
+            match stype {
+                SECTION_TYPE_QUANTIZED_MESH => mesh_payload = Some(&slice[byte_offset..end]),
+                SECTION_TYPE_MATERIALS => mat_payload = Some(&slice[byte_offset..end]),
+                SECTION_TYPE_TEXTURE_COORDINATES => uv_payload = Some(&slice[byte_offset..end]),
+                _ => {}
             }
         }
     }
@@ -223,26 +347,57 @@ pub fn decode_10d_mesh_from_bytes(
         }
     }
 
+    let parsed_mat = mat_payload.and_then(parse_materials_section);
+    let has_materials = parsed_mat.is_some();
+    let primary_material = parsed_mat.unwrap_or(DecodedMaterial10d {
+        base_color: [tint[0], tint[1], tint[2], 1.0],
+        ..DecodedMaterial10d::default()
+    });
+    let decoded_uvs = uv_payload
+        .map(|p| parse_uvs_section(p, vertex_count))
+        .unwrap_or_default();
+    let has_uvs = decoded_uvs.len() == vertex_count;
+
     let mut vertices = Vec::with_capacity(vertex_count);
-    for (p, n) in positions.iter().zip(normals.iter()) {
+    for (idx, (p, n)) in positions.iter().zip(normals.iter()).enumerate() {
         let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
         let nn = if len > 1e-6 {
             [n[0] / len, n[1] / len, n[2] / len]
         } else {
             [0.0, 1.0, 0.0]
         };
-        // Subtle vertical gradient (richer warm trunk at base, brighter canopy/crown on top)
+        let base_rgb = if has_materials {
+            [
+                primary_material.base_color[0],
+                primary_material.base_color[1],
+                primary_material.base_color[2],
+            ]
+        } else {
+            tint
+        };
         let h_t = p[1].clamp(0.0, 1.0);
         let col = [
-            (tint[0] * (0.68 + 0.42 * h_t)).min(1.0),
-            (tint[1] * (0.65 + 0.45 * h_t)).min(1.0),
-            (tint[2] * (0.65 + 0.40 * h_t)).min(1.0),
-            1.0,
+            (base_rgb[0] * (0.68 + 0.42 * h_t)).min(1.0),
+            (base_rgb[1] * (0.65 + 0.45 * h_t)).min(1.0),
+            (base_rgb[2] * (0.65 + 0.40 * h_t)).min(1.0),
+            primary_material.base_color[3],
         ];
+        let uv = if has_uvs {
+            decoded_uvs[idx]
+        } else {
+            [(p[0] + 0.5).clamp(0.0, 1.0), (p[2] + 0.5).clamp(0.0, 1.0)]
+        };
         vertices.push(MeshVertex {
             position: *p,
             normal: nn,
             color: col,
+            uv,
+            pbr: [
+                primary_material.metallic,
+                primary_material.roughness,
+                primary_material.emissive,
+                SURFACE_KIND_PBR,
+            ],
         });
     }
 
@@ -254,6 +409,9 @@ pub fn decode_10d_mesh_from_bytes(
         version,
         section_count,
         has_holo,
+        has_materials,
+        has_uvs,
+        primary_material,
     })
 }
 
@@ -401,6 +559,10 @@ pub fn decode_10d_mesh_world_space(
         }
     }
 
+    let primary_material = DecodedMaterial10d {
+        base_color: [tint[0], tint[1], tint[2], 1.0],
+        ..DecodedMaterial10d::default()
+    };
     let mut vertices = Vec::with_capacity(vertex_count);
     for (p, n) in positions.iter().zip(normals.iter()) {
         let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
@@ -420,6 +582,16 @@ pub fn decode_10d_mesh_world_space(
             position: *p,
             normal: nn,
             color: col,
+            uv: [
+                ((p[0] - min[0]) / extent[0]).clamp(0.0, 1.0),
+                ((p[2] - min[2]) / extent[2]).clamp(0.0, 1.0),
+            ],
+            pbr: [
+                primary_material.metallic,
+                primary_material.roughness,
+                primary_material.emissive,
+                SURFACE_KIND_PBR,
+            ],
         });
     }
 
@@ -431,6 +603,9 @@ pub fn decode_10d_mesh_world_space(
         version,
         section_count,
         has_holo,
+        has_materials: false,
+        has_uvs: false,
+        primary_material,
     })
 }
 
@@ -464,6 +639,8 @@ pub fn append_world_placed_mesh(
             ],
             normal: rn,
             color: v.color,
+            uv: v.uv,
+            pbr: v.pbr,
         });
     }
     for &idx in &mesh.indices {
@@ -547,10 +724,17 @@ pub fn build_living_world_terrain_mesh(grid_n: usize, half_extent: f32) -> Decod
                 ]
             };
 
+            let is_water = elev < 0.24;
             vertices.push(MeshVertex {
                 position: [x, y, z],
                 normal: [nx / len, ny / len, nz / len],
                 color: col,
+                uv: [ix as f32 / n as f32, iz as f32 / n as f32],
+                pbr: if is_water {
+                    [0.05, 0.08, 0.0, SURFACE_KIND_WATER]
+                } else {
+                    [0.04, 0.78, 0.0, SURFACE_KIND_PBR]
+                },
             });
         }
     }
@@ -574,6 +758,49 @@ pub fn build_living_world_terrain_mesh(grid_n: usize, half_extent: f32) -> Decod
         version: 2,
         section_count: 1,
         has_holo: true,
+        has_materials: false,
+        has_uvs: true,
+        primary_material: DecodedMaterial10d::default(),
+    }
+}
+
+/// Appends an inverted atmospheric sky dome hemisphere around the world (`SURFACE_KIND_SKY_DOME`).
+pub fn append_sky_dome(
+    out_verts: &mut Vec<MeshVertex>,
+    out_indices: &mut Vec<u32>,
+    radius: f32,
+) {
+    let segs_lon = 24usize;
+    let segs_lat = 10usize;
+    let base = out_verts.len() as u32;
+    for ilat in 0..=segs_lat {
+        let v = ilat as f32 / segs_lat as f32;
+        let phi = (v - 0.15) * std::f32::consts::FRAC_PI_2;
+        let y = phi.sin() * radius;
+        let ring_r = phi.cos() * radius;
+        for ilon in 0..=segs_lon {
+            let u = ilon as f32 / segs_lon as f32;
+            let theta = u * std::f32::consts::TAU;
+            let x = theta.cos() * ring_r;
+            let z = theta.sin() * ring_r;
+            out_verts.push(MeshVertex {
+                position: [x, y, z],
+                normal: [-x / radius, -y / radius, -z / radius],
+                color: [0.35, 0.62, 0.92, 1.0],
+                uv: [u, v],
+                pbr: [0.0, 1.0, 1.0, SURFACE_KIND_SKY_DOME],
+            });
+        }
+    }
+    let row = (segs_lon + 1) as u32;
+    for ilat in 0..segs_lat as u32 {
+        for ilon in 0..segs_lon as u32 {
+            let a = base + ilat * row + ilon;
+            let b = a + 1;
+            let c = a + row;
+            let d = c + 1;
+            out_indices.extend_from_slice(&[a, b, c, b, d, c]);
+        }
     }
 }
 
@@ -595,6 +822,8 @@ pub fn append_transformed_mesh(
             ],
             normal: v.normal,
             color: v.color,
+            uv: v.uv,
+            pbr: v.pbr,
         });
     }
     for &idx in &mesh.indices {
@@ -707,6 +936,8 @@ fn append_box(
                 position: p,
                 normal: n,
                 color,
+                uv: [0.0, 0.0],
+                pbr: [0.15, 0.35, 0.45, SURFACE_KIND_PBR],
             });
         }
         out_indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
