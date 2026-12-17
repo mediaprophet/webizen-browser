@@ -347,7 +347,9 @@ pub fn WebizenBrowserApp() -> Element {
     };
 
     let snapshots = tabs.read().snapshots();
-    let visible_tabs: Vec<_> = snapshots.into_iter().take(4).collect();
+    let max_visible_tabs = ((win_w().max(960).saturating_sub(560)) / 84).clamp(4, 10);
+    let overflow_tab_count = snapshots.len().saturating_sub(max_visible_tabs);
+    let visible_tabs: Vec<_> = snapshots.iter().take(max_visible_tabs).cloned().collect();
     let active_tab = tabs.read().active_snapshot();
     let active_kind = active_tab
         .as_ref()
@@ -450,38 +452,39 @@ pub fn WebizenBrowserApp() -> Element {
     } else {
         total_w
     };
-    let stage_style = format!("display: flex; flex-direction: row; width: {total_w}px; height: {stage_h}px; background-color: #060b16;");
-    let vp_w_style = format!("width: {vp_w_px}px; height: {stage_h}px; display: flex; flex-direction: column; background-color: #060b16;");
-    let obj_box_style = format!("width: {vp_w_px}px; height: {obj_h}px; display: block; background-color: #060b16;");
-    let hud_row_style = format!("width: {vp_w_px}px; height: 44px; display: flex; flex-direction: row; align-items: center; padding: 0px 14px; gap: 8px; background-color: {}; border-top: 1px solid {};", pal.bar_bg, pal.border);
-    let hud_spacer_px = vp_w_px.saturating_sub(890);
-    let hud_spacer_style = format!("width: {hud_spacer_px}px; height: 1px;");
+    let stage_style = format!("display: flex; flex-direction: row; width: 100%; flex: 1; min-height: 0; height: {stage_h}px; background-color: #060b16;");
+    let vp_w_style = format!("flex: 1; min-width: 360px; width: {vp_w_px}px; height: {stage_h}px; display: flex; flex-direction: column; background-color: #060b16;");
+    let obj_box_style = format!("width: 100%; flex: 1; min-height: 200px; height: {obj_h}px; display: block; background-color: #060b16;");
+    let hud_row_style = format!("width: 100%; height: 44px; display: flex; flex-direction: row; align-items: center; padding: 0px 14px; gap: 8px; background-color: {}; border-top: 1px solid {};", pal.bar_bg, pal.border);
+    let hud_spacer_style = "flex: 1; min-width: 8px; height: 1px;".to_string();
 
-    let tabs_used_px = 32 + 4 + 62 + 4 + (visible_tabs.len() * (114 + 4)) + 44 + 4 + 40 + 4;
-    let studio_group_px = 52 + 4 + 80 + 4 + 76 + 4 + 64 + 4 + 40 + 4 + 26 + 4 + 26 + 4 + 26;
-    let tab_spacer_px = total_w.saturating_sub(110 + tabs_used_px + studio_group_px).max(4);
-    let tab_spacer_style = format!("width: {tab_spacer_px}px; height: 34px;");
+    let tab_pill_w = if visible_tabs.is_empty() {
+        118usize
+    } else {
+        let budget = total_w.saturating_sub(620);
+        (budget / visible_tabs.len()).clamp(78, 132)
+    };
+    let tab_lbl_w = tab_pill_w.saturating_sub(28).max(46);
+    let tab_spacer_style = "flex: 1; min-width: 8px; height: 34px;".to_string();
 
-    let root_style = format!("display: flex; flex-direction: column; width: {total_w}px; height: {total_h}px; background-color: {}; color: {}; font-family: system-ui, sans-serif; font-size: 13px; margin: 0px; padding: 0px;", pal.bar_bg, pal.text);
-    let strip_style = format!("display: flex; flex-direction: row; align-items: center; width: {total_w}px; height: 44px; padding: 0px 8px; gap: 4px; background-color: {}; border-bottom: 1px solid {};", pal.strip_bg, pal.border);
-    let nav_style = format!("display: flex; flex-direction: row; align-items: center; width: {total_w}px; height: 50px; padding: 0px 12px; gap: 8px; background-color: {}; border-bottom: 1px solid {};", pal.bar_bg, pal.border);
-    let footer_style = format!("display: flex; flex-direction: row; align-items: center; justify-content: space-between; width: {total_w}px; height: 28px; padding: 0px 14px; background-color: {}; border-top: 1px solid {}; color: {}; font-size: 11px;", pal.strip_bg, pal.border, pal.text_muted);
+    let root_style = format!("display: flex; flex-direction: column; width: {total_w}px; height: {total_h}px; background-color: {}; color: {}; font-family: system-ui, sans-serif; font-size: 13px; margin: 0px; padding: 0px; overflow: hidden;", pal.bar_bg, pal.text);
+    let strip_style = format!("display: flex; flex-direction: row; align-items: center; width: 100%; height: 44px; padding: 0px 8px; gap: 4px; background-color: {}; border-bottom: 1px solid {}; flex-shrink: 0;", pal.strip_bg, pal.border);
+    let nav_style = format!("display: flex; flex-direction: row; align-items: center; width: 100%; height: 50px; padding: 0px 12px; gap: 8px; background-color: {}; border-bottom: 1px solid {}; flex-shrink: 0;", pal.bar_bg, pal.border);
+    let footer_style = format!("display: flex; flex-direction: row; align-items: center; justify-content: space-between; width: 100%; height: 28px; padding: 0px 14px; background-color: {}; border-top: 1px solid {}; color: {}; font-size: 11px; flex-shrink: 0;", pal.strip_bg, pal.border, pal.text_muted);
 
     let badge_style = format!(
-        "display: flex; align-items: center; justify-content: center; width: 92px; height: 28px; border-radius: 14px; background-color: {badge_bg}; color: {badge_fg}; font-size: 11px;"
+        "display: flex; align-items: center; justify-content: center; width: 92px; height: 28px; border-radius: 14px; background-color: {badge_bg}; color: {badge_fg}; font-size: 11px; flex-shrink: 0;"
     );
 
     let back_color = if can_go_back { pal.text } else { pal.text_muted };
     let fwd_color = if can_go_forward { pal.text } else { pal.text_muted };
-    let back_style = format!("display: flex; align-items: center; justify-content: center; width: 32px; height: 34px; border-radius: 8px; background-color: {}; border: 1px solid {}; color: {back_color}; font-size: 13px;", pal.btn_bg, pal.border);
-    let fwd_style = format!("display: flex; align-items: center; justify-content: center; width: 32px; height: 34px; border-radius: 8px; background-color: {}; border: 1px solid {}; color: {fwd_color}; font-size: 13px;", pal.btn_bg, pal.border);
-    let reload_style = format!("display: flex; align-items: center; justify-content: center; width: 32px; height: 34px; border-radius: 8px; background-color: {}; border: 1px solid {}; color: {}; font-size: 13px;", pal.btn_bg, pal.border, pal.text);
-    let home_style = format!("display: flex; align-items: center; justify-content: center; width: 54px; height: 34px; border-radius: 8px; background-color: {}; border: 1px solid {}; color: {}; font-size: 12px;", pal.btn_bg, pal.border, pal.text);
+    let back_style = format!("display: flex; align-items: center; justify-content: center; width: 32px; height: 34px; border-radius: 8px; background-color: {}; border: 1px solid {}; color: {back_color}; font-size: 14px; flex-shrink: 0;", pal.btn_bg, pal.border);
+    let fwd_style = format!("display: flex; align-items: center; justify-content: center; width: 32px; height: 34px; border-radius: 8px; background-color: {}; border: 1px solid {}; color: {fwd_color}; font-size: 14px; flex-shrink: 0;", pal.btn_bg, pal.border);
+    let reload_style = format!("display: flex; align-items: center; justify-content: center; width: 32px; height: 34px; border-radius: 8px; background-color: {}; border: 1px solid {}; color: {}; font-size: 14px; flex-shrink: 0;", pal.btn_bg, pal.border, pal.text);
+    let home_style = format!("display: flex; align-items: center; justify-content: center; width: 58px; height: 34px; border-radius: 8px; background-color: {}; border: 1px solid {}; color: {}; font-size: 12px; flex-shrink: 0;", pal.btn_bg, pal.border, pal.text);
 
-    let omnibox_wrap_w = total_w.saturating_sub(24 + 32 + 8 + 32 + 8 + 32 + 8 + 54 + 8 + 80 + 8 + 72 + 16).max(320);
-    let omnibox_input_w = omnibox_wrap_w.saturating_sub(16 + 92 + 8 + 54 + 8).max(140);
-    let omnibox_wrap_style = format!("display: flex; flex-direction: row; align-items: center; width: {omnibox_wrap_w}px; height: 36px; border-radius: 18px; background-color: {}; border: 1px solid {}; padding: 0px 8px; gap: 8px;", pal.input_bg, pal.border);
-    let omnibox_input_style = format!("width: {omnibox_input_w}px; height: 28px; border-radius: 12px; background-color: {}; border: 0px solid transparent; color: {}; font-size: 13px; padding: 4px 8px;", pal.input_bg, pal.text);
+    let omnibox_wrap_style = format!("display: flex; flex-direction: row; align-items: center; flex: 1; min-width: 260px; height: 36px; border-radius: 18px; background-color: {}; border: 1px solid {}; padding: 0px 8px; gap: 8px;", pal.input_bg, pal.border);
+    let omnibox_input_style = format!("flex: 1; min-width: 120px; height: 28px; border-radius: 12px; background-color: {}; border: 0px solid transparent; color: {}; font-size: 13px; padding: 4px 8px;", pal.input_bg, pal.text);
 
     let btn_browse_style = pill_btn_style(54, drawer() == ActiveDrawer::None, "#0284c7", pal);
     let btn_place_style = pill_btn_style(84, drawer() == ActiveDrawer::PlaceStudio, "#0369a1", pal);
@@ -490,11 +493,42 @@ pub fn WebizenBrowserApp() -> Element {
     let btn_pers_style = pill_btn_style(80, drawer() == ActiveDrawer::Personalisation, "#0284c7", pal);
     let btn_soc_style = pill_btn_style(72, drawer() == ActiveDrawer::SocialWeb, "#7c3aed", pal);
 
-    let drawer_style = format!("width: {drawer_w}px; height: {stage_h}px; display: flex; flex-direction: column; gap: 10px; padding: 12px; background-color: {}; border-left: 1px solid {};", pal.surface, pal.border);
-    let card_style = format!("display: flex; flex-direction: column; width: 336px; gap: 6px; padding: 12px; border-radius: 12px; background-color: {}; border: 1px solid {};", pal.card_bg, pal.border);
+    let drawer_style = format!("width: {drawer_w}px; height: {stage_h}px; flex-shrink: 0; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 10px; padding: 12px; background-color: {}; border-left: 1px solid {};", pal.surface, pal.border);
+    let card_style = format!("display: flex; flex-direction: column; width: 336px; gap: 6px; padding: 12px; border-radius: 12px; background-color: {}; border: 1px solid {}; flex-shrink: 0;", pal.card_bg, pal.border);
     let field_style = format!("width: 310px; height: 30px; border-radius: 8px; padding: 4px 10px; background-color: {}; border: 1px solid {}; color: {}; font-size: 12px;", pal.input_bg, pal.border, pal.text);
     let soft_btn_style = format!("width: 310px; height: 30px; border-radius: 8px; background-color: {}; border: 1px solid {}; color: {}; font-size: 12px;", pal.btn_bg, pal.border, pal.text);
     let hud_btn_style = format!("display: flex; align-items: center; justify-content: center; width: 82px; height: 28px; border-radius: 7px; background-color: {}; border: 1px solid {}; color: {}; font-size: 11px;", pal.btn_bg, pal.border, pal.text);
+
+    // Omnibox URL history & bookmark autocomplete suggestions
+    let omnibox_query = omnibox_text.read().trim().to_ascii_lowercase();
+    let active_uri_lower = active_tab
+        .as_ref()
+        .map(|t| t.uri.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut autocomplete_candidates: Vec<String> = vec![
+        "https://webizen.au".to_string(),
+        "qualia://chora/universe".to_string(),
+        "https://example.org".to_string(),
+    ];
+    for snap in &snapshots {
+        if !autocomplete_candidates.iter().any(|u| u.eq_ignore_ascii_case(&snap.uri)) {
+            autocomplete_candidates.push(snap.uri.clone());
+        }
+    }
+    for bm in &personalisation.read().bookmarks {
+        if !autocomplete_candidates.iter().any(|u| u.eq_ignore_ascii_case(&bm.uri)) {
+            autocomplete_candidates.push(bm.uri.clone());
+        }
+    }
+    let autocomplete_matches: Vec<String> = if !omnibox_query.is_empty() && omnibox_query != active_uri_lower {
+        autocomplete_candidates
+            .into_iter()
+            .filter(|u| u.to_ascii_lowercase().contains(&omnibox_query))
+            .take(5)
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let picked_label = status_3d
         .selected_node_label
@@ -533,8 +567,8 @@ pub fn WebizenBrowserApp() -> Element {
                         let bg = if tab.active { pal.tab_active_bg } else { pal.tab_inactive_bg };
                         let brd = if tab.active { pal.accent } else { pal.border };
                         let fg = if tab.active { pal.text } else { pal.text_muted };
-                        let pill_style = format!("display: flex; flex-direction: row; align-items: center; width: 118px; height: 32px; border-radius: 9px; padding: 0px 4px; gap: 2px; background-color: {bg}; border: 1px solid {brd};");
-                        let lbl_style = format!("width: 88px; height: 26px; background-color: transparent; border: 0px solid transparent; color: {fg}; font-size: 11px; padding: 0px 2px;");
+                        let pill_style = format!("display: flex; flex-direction: row; align-items: center; width: {tab_pill_w}px; height: 32px; border-radius: 9px; padding: 0px 4px; gap: 2px; background-color: {bg}; border: 1px solid {brd}; flex-shrink: 0;");
+                        let lbl_style = format!("width: {tab_lbl_w}px; height: 26px; background-color: transparent; border: 0px solid transparent; color: {fg}; font-size: 11px; padding: 0px 2px;");
                         let w3d_t = webizen_for_tab.clone();
                         let ch_t = chora_for_tab.clone();
                         let tab_click = tab.clone();
@@ -566,15 +600,22 @@ pub fn WebizenBrowserApp() -> Element {
                                             omnibox_text.set(cur.uri);
                                         }
                                     },
-                                    "x"
+                                    "✕"
                                 }
                             }
                         }
                     }
                 }
 
+                if overflow_tab_count > 0 {
+                    div {
+                        style: "display: flex; align-items: center; justify-content: center; padding: 0px 8px; height: 28px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text_muted}; font-size: 11px; flex-shrink: 0;",
+                        "+{overflow_tab_count}"
+                    }
+                }
+
                 button {
-                    style: "display: flex; align-items: center; justify-content: center; width: 46px; height: 30px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: #15803d; font-size: 11px;",
+                    style: "display: flex; align-items: center; justify-content: center; width: 52px; height: 30px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: #15803d; font-size: 11px; flex-shrink: 0;",
                     onclick: move |_| {
                         let opened = tabs.write().open_tab("https://example.org");
                         if let Ok(id) = opened {
@@ -586,11 +627,11 @@ pub fn WebizenBrowserApp() -> Element {
                             });
                         }
                     },
-                    "+ Web"
+                    "＋ Web"
                 }
 
                 button {
-                    style: "display: flex; align-items: center; justify-content: center; width: 42px; height: 30px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: #0284c7; font-size: 11px;",
+                    style: "display: flex; align-items: center; justify-content: center; width: 46px; height: 30px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: #0284c7; font-size: 11px; flex-shrink: 0;",
                     onclick: move |_| {
                         let opened = tabs.write().open_tab("qualia://chora/universe");
                         if let Ok(id) = opened {
@@ -601,7 +642,7 @@ pub fn WebizenBrowserApp() -> Element {
                             ));
                         }
                     },
-                    "+ 3D"
+                    "＋ 3D"
                 }
 
                 // Draggable frameless titlebar grip
@@ -651,30 +692,30 @@ pub fn WebizenBrowserApp() -> Element {
                     "Scenario"
                 }
                 button {
-                    style: "display: flex; align-items: center; justify-content: center; width: 42px; height: 30px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text_muted}; font-size: 11px;",
+                    style: "display: flex; align-items: center; justify-content: center; width: 42px; height: 30px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text_muted}; font-size: 11px; flex-shrink: 0;",
                     onclick: move |_| dark_mode.toggle(),
-                    if dark_mode() { "Light" } else { "Dark" }
+                    if dark_mode() { "☀" } else { "☾" }
                 }
                 button {
-                    style: "display: flex; align-items: center; justify-content: center; width: 26px; height: 30px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text}; font-size: 13px;",
+                    style: "display: flex; align-items: center; justify-content: center; width: 28px; height: 30px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text}; font-size: 14px; flex-shrink: 0;",
                     onclick: move |_| {
                         win_for_min.set_minimized(true);
                     },
-                    "_"
+                    "−"
                 }
                 button {
-                    style: "display: flex; align-items: center; justify-content: center; width: 26px; height: 30px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text}; font-size: 12px;",
+                    style: "display: flex; align-items: center; justify-content: center; width: 28px; height: 30px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text}; font-size: 13px; flex-shrink: 0;",
                     onclick: move |_| {
                         let next = !win_for_max.is_maximized();
                         win_for_max.set_maximized(next);
                         is_maximized.set(next);
                     },
-                    if is_maximized() { "[]" } else { "+" }
+                    if is_maximized() { "❐" } else { "□" }
                 }
                 button {
-                    style: "display: flex; align-items: center; justify-content: center; width: 26px; height: 30px; border-radius: 8px; background-color: #fee2e2; border: 1px solid #fca5a5; color: #b91c1c; font-size: 13px;",
+                    style: "display: flex; align-items: center; justify-content: center; width: 28px; height: 30px; border-radius: 8px; background-color: #fee2e2; border: 1px solid #fca5a5; color: #b91c1c; font-size: 13px; flex-shrink: 0;",
                     onclick: move |_| -> () { std::process::exit(0); },
-                    "x"
+                    "✕"
                 }
             }
 
@@ -695,7 +736,7 @@ pub fn WebizenBrowserApp() -> Element {
                             dispatch_tab_navigation(&prev, &chora_for_back, &webizen_for_back);
                         }
                     },
-                    "<"
+                    "←"
                 }
                 button {
                     style: "{fwd_style}",
@@ -708,7 +749,7 @@ pub fn WebizenBrowserApp() -> Element {
                             dispatch_tab_navigation(&next, &chora_for_fwd, &webizen_for_fwd);
                         }
                     },
-                    ">"
+                    "→"
                 }
                 button {
                     style: "{reload_style}",
@@ -717,7 +758,7 @@ pub fn WebizenBrowserApp() -> Element {
                             dispatch_tab_navigation(&cur, &chora_for_reload, &webizen_for_reload);
                         }
                     },
-                    "R"
+                    "↻"
                 }
                 button {
                     style: "{home_style}",
@@ -727,7 +768,7 @@ pub fn WebizenBrowserApp() -> Element {
                             webizen_for_home.send(Webizen3dCommand::LoadWorldUri(snap.uri));
                         }
                     },
-                    "Home"
+                    "⌂ Home"
                 }
 
                 // Single Unified Rounded Omnibox Pill with live painted <input> text & caret!
@@ -831,6 +872,33 @@ pub fn WebizenBrowserApp() -> Element {
                         });
                     },
                     "Social"
+                }
+            }
+
+            if !autocomplete_matches.is_empty() {
+                div {
+                    style: "display: flex; flex-direction: row; align-items: center; width: 100%; height: 32px; padding: 0px 14px; gap: 6px; background-color: {pal.surface}; border-bottom: 1px solid {pal.border}; flex-shrink: 0;",
+                    span { style: "color: {pal.text_muted}; font-size: 11px;", "Suggestions:" }
+                    for suggestion in autocomplete_matches {
+                        {
+                            let sug_uri = suggestion.clone();
+                            let ch_s = chora_2d_handle.clone();
+                            let w3d_s = webizen_3d_handle.clone();
+                            rsx! {
+                                button {
+                                    key: "{suggestion}",
+                                    style: "height: 24px; padding: 0px 10px; border-radius: 12px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.accent}; font-size: 11px;",
+                                    onclick: move |_| {
+                                        if let Ok(snap) = tabs.write().navigate_active(&sug_uri) {
+                                            omnibox_text.set(snap.uri.clone());
+                                            dispatch_tab_navigation(&snap, &ch_s, &w3d_s);
+                                        }
+                                    },
+                                    "{suggestion}"
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
