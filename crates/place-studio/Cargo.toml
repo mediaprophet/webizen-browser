@@ -1,0 +1,15 @@
+[package]
+name = "place-studio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Place finder, multi-repo local asset discovery, two-tier AREF/INST manifold authoring, local saving, and online publish queue"
+
+[dependencies]
+etalon-render.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,25 @@
+[package]
+name = "viewport-webizen-3d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "QualiaDB / Webizen 3D & HOLO 10D v2 Etalon GPU viewport implementing Aether EtalonSurfaceDelegate"
+
+[dependencies]
+aether-native.workspace = true
+aether-native-dom.workspace = true
+anyrender.workspace = true
+blitz-traits.workspace = true
+bytemuck = { version = "1.25", features = ["derive"] }
+etalon.workspace = true
+etalon-render.workspace = true
+kurbo.workspace = true
+peniko.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq = "3"
+url.workspace = true
+webizen-runtime.workspace = true

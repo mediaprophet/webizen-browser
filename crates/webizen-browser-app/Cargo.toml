@@ -1,0 +1,19 @@
+[package]
+name = "webizen-browser-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Webizen Dual-Stack Browser executable uniting Clean-Room Chora 2D Web and QualiaDB/Webizen 3D Environments on Aether + Etalon"
+
+[[bin]]
+name = "webizen-browser"
+path = "src/main.rs"
+
+[dependencies]
+aether-native.workspace = true
+browser-chrome-aether.workspace = true
+tracing-subscriber.workspace = true
+winit.workspace = true

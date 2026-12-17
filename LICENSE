@@ -1,0 +1,13 @@
+Copyright (c) 2026 Timothy Charles Holborn
+https://www.linkedin.com/in/ubiquitous/ | timothy.holborn@gmail.com
+
+License: Attribution-NonCommercial-NoDerivatives 4.0 International (CC BY-NC-ND 4.0)
+Full legal code: https://creativecommons.org/licenses/by-nc-nd/4.0/legalcode
+
+All QualiaDB, Webizen, Aether, Etalon, Chora clean-room, and Webizen Browser
+architectures, integrations, modifications, and extensions are protected under
+the above copyright and moral rights (UDHR Article 27(2) / ICESCR Article 15(1)(c)),
+with a Permissive Commons commercial-paydown pathway.
+
+Upstream permissive third-party crates retain their respective MIT, Apache-2.0,
+BSD, ISC, Zlib, or Unicode-3.0 licenses. Zero MPL-2.0 crates are permitted.

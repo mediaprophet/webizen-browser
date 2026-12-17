@@ -1,0 +1,22 @@
+[package]
+name = "browser-chrome-aether"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Native Aether RSX dual-stack browser chrome hosting Chora 2D tabs, Webizen 3D Etalon tabs, and extensible Personalisation/Social-Web rails"
+
+[dependencies]
+aether.workspace = true
+aether-native.workspace = true
+browser-core.workspace = true
+browser-ext-abi.workspace = true
+personalisation-host.workspace = true
+place-studio.workspace = true
+scenario-studio.workspace = true
+social-web-host.workspace = true
+synth-llm-bridge.workspace = true
+viewport-chora-2d.workspace = true
+viewport-webizen-3d.workspace = true

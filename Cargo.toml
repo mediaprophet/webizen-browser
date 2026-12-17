@@ -1,0 +1,117 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/browser-core",
+    "crates/browser-ext-abi",
+    "crates/viewport-chora-2d",
+    "crates/viewport-webizen-3d",
+    "crates/personalisation-host",
+    "crates/social-web-host",
+    "crates/place-studio",
+    "crates/synth-llm-bridge",
+    "crates/scenario-studio",
+    "crates/browser-chrome-aether",
+    "crates/webizen-browser-app",
+]
+exclude = [
+    "workers/chora-2d-worker",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.0"
+authors = ["Timothy Charles Holborn <timothy.holborn@gmail.com>"]
+license = "CC-BY-NC-ND-4.0"
+publish = false
+
+[workspace.dependencies]
+# Internal workspace crates
+browser-core = { path = "crates/browser-core" }
+browser-ext-abi = { path = "crates/browser-ext-abi" }
+viewport-chora-2d = { path = "crates/viewport-chora-2d" }
+viewport-webizen-3d = { path = "crates/viewport-webizen-3d" }
+personalisation-host = { path = "crates/personalisation-host" }
+social-web-host = { path = "crates/social-web-host" }
+place-studio = { path = "crates/place-studio" }
+synth-llm-bridge = { path = "crates/synth-llm-bridge" }
+scenario-studio = { path = "crates/scenario-studio" }
+browser-chrome-aether = { path = "crates/browser-chrome-aether" }
+
+# QualiaDB / Webizen 3D & Human-Centric foundation (local working tree)
+webizen-render = { path = "C:/github/qualiaDB/crates/webizen-render", default-features = false }
+webizen-runtime = { path = "C:/github/qualiaDB/crates/webizen-runtime" }
+qualia-app-contract = { path = "C:/github/qualiaDB/crates/qualia-app-contract" }
+vibescript-abi = { path = "C:/github/qualiaDB/crates/vibescript-abi" }
+vibe = { path = "C:/github/qualiaDB/crates/vibe" }
+work-graph = { path = "C:/github/qualiaDB/crates/work-graph" }
+qualia-peer = { path = "C:/github/qualiaDB/crates/qualia-peer" }
+
+# Aether native GUI toolkit (local working tree, 0 MPL-2.0)
+aether = { path = "C:/github/Aether/packages/aether", features = ["native"] }
+aether-native = { path = "C:/github/Aether/packages/native" }
+aether-native-dom = { path = "C:/github/Aether/packages/native-dom" }
+blitz-traits = { path = "C:/github/Aether/vendor/blitz/blitz-traits" }
+
+# Etalon GPU stack (local working tree)
+etalon = { path = "C:/github/etalon/etalon", default-features = false, features = ["std", "wgsl", "noop", "vulkan", "dx12", "metal", "gles"] }
+etalon-render = { path = "C:/github/etalon/crates/etalon-render", features = ["gpu"] }
+
+# QAP container compiler/format (local working tree)
+qap-format-core = { path = "C:/github/qap-compiler/crates/qap-format-core" }
+
+# Common permissive dependencies
+anyrender = "0.14.0"
+peniko = "0.6.1"
+kurbo = "0.13.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+url = "2.5"
+sha2 = "0.11.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+winit = "=0.31.0-beta.3"
+
+# Unify all transitive git references to local working trees (honoring unpushed local improvements)
+[patch."https://github.com/mediaprophet/etalon.git"]
+prism = { path = "C:/github/etalon/prism" }
+prism-types = { path = "C:/github/etalon/prism-types" }
+etalon = { path = "C:/github/etalon/etalon" }
+etalon-hal = { path = "C:/github/etalon/etalon-hal" }
+etalon-core = { path = "C:/github/etalon/etalon-core" }
+etalon-types = { path = "C:/github/etalon/etalon-types" }
+etalon-sync = { path = "C:/github/etalon/etalon-sync" }
+etalon-prism-bridge = { path = "C:/github/etalon/etalon-prism-bridge" }
+etalon-core-deps-apple = { path = "C:/github/etalon/etalon-core/platform-deps/apple" }
+etalon-core-deps-emscripten = { path = "C:/github/etalon/etalon-core/platform-deps/emscripten" }
+etalon-core-deps-linux-android-bsd = { path = "C:/github/etalon/etalon-core/platform-deps/linux-android-bsd" }
+etalon-core-deps-wasm = { path = "C:/github/etalon/etalon-core/platform-deps/wasm" }
+etalon-core-deps-windows = { path = "C:/github/etalon/etalon-core/platform-deps/windows" }
+etalon-signal = { path = "C:/github/etalon/crates/etalon-signal" }
+etalon-inference-kernel = { path = "C:/github/etalon/crates/etalon-inference-kernel" }
+etalon-wgsl-forge = { path = "C:/github/etalon/crates/etalon-wgsl-forge" }
+etalon-model = { path = "C:/github/etalon/crates/etalon-model" }
+etalon-model-io = { path = "C:/github/etalon/crates/etalon-model-io" }
+etalon-tensor = { path = "C:/github/etalon/crates/etalon-tensor" }
+etalon-inference = { path = "C:/github/etalon/crates/etalon-inference" }
+etalon-render = { path = "C:/github/etalon/crates/etalon-render" }
+
+[patch."https://github.com/mediaprophet/hypermedia-production.git"]
+vector-compute-shaders = { path = "C:/github/Aether/vendor/hypermedia/vector-compute-shaders" }
+vector-compute-renderer = { path = "C:/github/Aether/vendor/hypermedia/vector-compute-renderer" }
+gpu-command-profiler = { path = "C:/github/Aether/vendor/hypermedia/gpu-command-profiler" }
+vector-gpu-render-adapter = { path = "C:/github/hypermedia-production/crates/vector-gpu-render-adapter" }
+vector-cpu-render-adapter = { path = "C:/github/hypermedia-production/crates/vector-cpu-render-adapter" }
+vector-hybrid-render-adapter = { path = "C:/github/hypermedia-production/crates/vector-hybrid-render-adapter" }
+vector-skia-render-adapter = { path = "C:/github/hypermedia-production/crates/vector-skia-render-adapter" }
+gpu-device-context = { path = "C:/github/hypermedia-production/crates/gpu-device-context" }
+
+[patch."https://github.com/mediaprophet/vibe-script.git"]
+vibescript-abi = { path = "C:/github/qualiaDB/crates/vibescript-abi" }
+
+[patch.crates-io]
+blitz-traits = { path = "C:/github/Aether/vendor/blitz/blitz-traits" }
+blitz-net = { path = "C:/github/Aether/vendor/blitz/blitz-net" }
+imap-proto = { path = "C:/github/qualiaDB/vendor/imap-proto" }

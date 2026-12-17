@@ -1,0 +1,20 @@
+[package]
+name = "viewport-chora-2d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Host-side Chora 2D traditional-web viewport bridge implementing Aether EtalonSurfaceDelegate over an isolated chora-2d-worker process"
+
+[dependencies]
+aether-native.workspace = true
+aether-native-dom.workspace = true
+anyrender.workspace = true
+blitz-traits.workspace = true
+etalon.workspace = true
+kurbo.workspace = true
+peniko.workspace = true
+serde.workspace = true
+serde_json.workspace = true

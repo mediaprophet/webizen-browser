@@ -1,0 +1,15 @@
+[package]
+name = "social-web-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Local-first Social-Web host (NaturalAgent identity, Solid LDP vault, QDNF peer hooks, annotations) with hot-updatable .qap slot"
+
+[dependencies]
+browser-core.workspace = true
+browser-ext-abi.workspace = true
+serde.workspace = true
+serde_json.workspace = true

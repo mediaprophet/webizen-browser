@@ -1,0 +1,17 @@
+# Hot-Updatable Personalisation Starter Module (.qap descriptor)
+schema: yaml-ld-q42/v2
+module_id: org.webizen.personalisation.starter
+version: 0.1.0
+browser_ext_abi: 1
+domain: personalisation
+license: CC-BY-NC-ND-4.0
+vibe_entrypoint: vibe/main.vibe
+capabilities:
+  - ReadPersonalPreferences
+  - WritePersonalPreferences
+  - ReadBookmarksGraph
+  - WriteBookmarksGraph
+ui_slots:
+  - LeftRail
+  - World3dHud
+layers: [L0, L1]

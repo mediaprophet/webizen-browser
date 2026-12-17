@@ -1,0 +1,18 @@
+# Hot-Updatable Social-Web Starter Module (.qap descriptor)
+schema: yaml-ld-q42/v2
+module_id: org.webizen.socialweb.starter
+version: 0.1.0
+browser_ext_abi: 1
+domain: social-web
+license: CC-BY-NC-ND-4.0
+vibe_entrypoint: vibe/main.vibe
+capabilities:
+  - ReadSolidPod
+  - WriteSolidPod
+  - QdnfPeerChannel
+  - ReadActiveTabMetadata
+  - Read3dPickSelection
+ui_slots:
+  - RightRail
+  - ContextMenu
+layers: [L0, L1]

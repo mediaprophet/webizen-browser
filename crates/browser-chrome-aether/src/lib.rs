@@ -1,0 +1,1502 @@
+// Copyright (c) 2026 Timothy Charles Holborn.
+// SPDX-License-Identifier: CC-BY-NC-ND-4.0
+
+#![forbid(unsafe_code)]
+
+//! Native Aether RSX Dual-Stack Browser Chrome + Place, Synth/LLM, and Scenario Studios.
+//!
+//! Uses `aether-native`'s upgraded `paint_bridge.rs` (true `border-radius` rounded rects +
+//! live `<input>` text & cursor caret rendering) with a crisp Daylight / Obsidian theme switcher,
+//! unified single-pill omnibox, native `webizen.au` 3D Living World support, and live GPU 2D/3D viewports.
+
+use std::path::PathBuf;
+
+use aether::prelude::*;
+use aether_native::winit::event::{
+    ElementState as WinitElementState, MouseButton as WinitMouseButton,
+    WindowEvent as WinitWindowEvent,
+};
+use aether_native::winit::keyboard::{Key as WinitKey, NamedKey as WinitNamedKey};
+use aether_native::winit::window::ResizeDirection;
+use aether_native::{CustomWidgetAttr, EtalonSurfaceWidget, use_window, use_window_event};
+use browser_core::{SecurityBadge, TabKind, TabManager};
+use browser_ext_abi::ExtensionHostRegistry;
+use personalisation_host::{PersonalisationHost, SemanticBookmark};
+use place_studio::{
+    MultiRepoAssetCatalog, PlaceManifoldProject, PlacePublishJob, PublishTarget, starter_places,
+};
+use scenario_studio::{
+    DialogueChoice, DialogueNode, EnvironmentTrigger, LogicExpr, ScenarioSimulator, StateEffect,
+    TriggerKind, compile_to_n3, compile_to_vibescript, starter_civics_scenario, validate_scenario,
+};
+use social_web_host::{RelationshipScope, SemanticAnnotation, SocialWebHost};
+use synth_llm_bridge::{LlmProviderConfig, SynthActionKind, SynthLlmSession};
+use viewport_chora_2d::{
+    Chora2dCommand, Chora2dViewportDelegate, Chora2dViewportHandle,
+    default_traditional_web_start_html,
+};
+use viewport_webizen_3d::{
+    Animated3dIconDelegate, Webizen3dCommand, Webizen3dViewportDelegate, Webizen3dViewportHandle,
+    build_webizen_au_living_world_scene,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveDrawer {
+    None,
+    PlaceStudio,
+    SynthLlm,
+    ScenarioStudio,
+    Personalisation,
+    SocialWeb,
+}
+
+#[derive(Clone, Copy)]
+struct ChromePalette {
+    strip_bg: &'static str,
+    bar_bg: &'static str,
+    surface: &'static str,
+    card_bg: &'static str,
+    input_bg: &'static str,
+    border: &'static str,
+    text: &'static str,
+    text_muted: &'static str,
+    tab_active_bg: &'static str,
+    tab_inactive_bg: &'static str,
+    accent: &'static str,
+    btn_bg: &'static str,
+}
+
+const DAYLIGHT_PALETTE: ChromePalette = ChromePalette {
+    strip_bg: "#e9eef5",
+    bar_bg: "#f7f9fc",
+    surface: "#ffffff",
+    card_bg: "#ffffff",
+    input_bg: "#eef2f7",
+    border: "#d5dde8",
+    text: "#0f172a",
+    text_muted: "#475569",
+    tab_active_bg: "#ffffff",
+    tab_inactive_bg: "#dde5f0",
+    accent: "#0284c7",
+    btn_bg: "#ffffff",
+};
+
+const OBSIDIAN_PALETTE: ChromePalette = ChromePalette {
+    strip_bg: "#090e18",
+    bar_bg: "#101829",
+    surface: "#0d1424",
+    card_bg: "#162138",
+    input_bg: "#090e18",
+    border: "#23314d",
+    text: "#f1f5f9",
+    text_muted: "#94a3b8",
+    tab_active_bg: "#1b2842",
+    tab_inactive_bg: "#0f172a",
+    accent: "#0284c7",
+    btn_bg: "#162138",
+};
+
+#[component]
+pub fn WebizenBrowserApp() -> Element {
+    let window = use_window();
+    let initial_scale = window.scale_factor().max(0.5);
+    let initial_size = window.surface_size();
+    let mut win_w = use_signal(|| ((initial_size.width as f64 / initial_scale).round() as usize).max(960));
+    let mut win_h = use_signal(|| ((initial_size.height as f64 / initial_scale).round() as usize).max(620));
+    let mut is_maximized = use_signal(|| window.is_maximized());
+    let mut ctrl_down = use_signal(|| false);
+    let mut alt_down = use_signal(|| false);
+    let mut shift_down = use_signal(|| false);
+
+    let mut dark_mode = use_signal(|| false);
+
+    let mut tabs = use_signal(|| {
+        let mut mgr = TabManager::new();
+        let _ = mgr.open_tab("https://webizen.au");
+        let _ = mgr.open_tab("qualia://chora/universe");
+        let _ = mgr.open_tab("https://example.org");
+        if let Some(first) = mgr.snapshots().first() {
+            mgr.set_active(first.id);
+        }
+        mgr
+    });
+
+    let mut drawer = use_signal(|| ActiveDrawer::None);
+
+    let mut omnibox_text = use_signal(|| {
+        tabs.read()
+            .active_snapshot()
+            .map(|s| s.uri)
+            .unwrap_or_else(|| "https://webizen.au/".to_string())
+    });
+
+    let mut personalisation = use_signal(PersonalisationHost::new);
+    let mut social_web = use_signal(SocialWebHost::new);
+
+    let places = use_signal(starter_places);
+    let mut place_project = use_signal(|| {
+        let first = starter_places().into_iter().next().expect("starter place");
+        PlaceManifoldProject::new(first)
+    });
+    let mut asset_catalog = use_signal(MultiRepoAssetCatalog::with_default_roots);
+    let mut asset_query = use_signal(String::new);
+    let mut place_status_msg =
+        use_signal(|| "Select a Place or scan your local repos to add assets.".to_string());
+    let mut last_publish_job = use_signal(|| Option::<PlacePublishJob>::None);
+
+    let mut synth_session = use_signal(SynthLlmSession::new);
+    let mut synth_slug_input = use_signal(|| "community-solar-pavilion".to_string());
+    let mut synth_prompt_input = use_signal(|| {
+        "Create a low-impact timber community pavilion with native shade".to_string()
+    });
+    let mut synth_status_msg =
+        use_signal(|| "Local LLM ready (online API disabled until opted in).".to_string());
+    let mut synth_output_preview = use_signal(String::new);
+
+    let mut scenario_graph =
+        use_signal(|| starter_civics_scenario("qualia://place/canberra-commons-precinct"));
+    let mut scenario_sim = use_signal(|| {
+        let g = starter_civics_scenario("qualia://place/canberra-commons-precinct");
+        ScenarioSimulator::start(&g)
+    });
+    let mut new_node_id = use_signal(|| "custom-beat-1".to_string());
+    let mut new_node_line =
+        use_signal(|| "What ecological or civic priority should we record here?".to_string());
+    let mut compiled_preview = use_signal(String::new);
+
+    let ext_registry = use_signal(|| {
+        let mut reg = ExtensionHostRegistry::new();
+        let p_manifest = PersonalisationHost::starter_qap_manifest();
+        let p_caps = p_manifest.requested_capabilities.clone();
+        let _ = reg.stage_module(p_manifest);
+        let _ = reg.activate_module("org.webizen.personalisation.starter", p_caps);
+
+        let s_manifest = SocialWebHost::starter_qap_manifest();
+        let s_caps = s_manifest.requested_capabilities.clone();
+        let _ = reg.stage_module(s_manifest);
+        let _ = reg.activate_module("org.webizen.socialweb.starter", s_caps);
+        reg
+    });
+
+    let (chora_2d_handle, chora_2d_attr) = use_hook(|| {
+        let handle = Chora2dViewportHandle::new();
+        let delegate = Chora2dViewportDelegate::new(
+            handle.clone(),
+            "https://example.org".to_string(),
+            default_traditional_web_start_html(),
+        );
+        let widget = EtalonSurfaceWidget::new(delegate);
+        (handle, CustomWidgetAttr::new(widget))
+    });
+
+    let (webizen_3d_handle, webizen_3d_attr) = use_hook(|| {
+        let handle = Webizen3dViewportHandle::new();
+        let delegate =
+            Webizen3dViewportDelegate::new(handle.clone(), "https://webizen.au/".to_string());
+        handle.send(Webizen3dCommand::SetScene(
+            build_webizen_au_living_world_scene(),
+        ));
+        let widget = EtalonSurfaceWidget::new(delegate);
+        (handle, CustomWidgetAttr::new(widget))
+    });
+
+    let brand_3d_icon_attr = use_hook(|| {
+        let widget = EtalonSurfaceWidget::new(Animated3dIconDelegate::new([0.22, 0.74, 0.97]));
+        CustomWidgetAttr::new(widget)
+    });
+
+    // Responsive window resize + global browser keyboard shortcuts
+    {
+        let win_ev = window.clone();
+        let chora_kb = chora_2d_handle.clone();
+        let w3d_kb = webizen_3d_handle.clone();
+        use_window_event(move |ev, _target| match ev {
+            WinitWindowEvent::PointerButton {
+                state: WinitElementState::Pressed,
+                button,
+                position,
+                ..
+            } => {
+                if button.clone().mouse_button() != Some(WinitMouseButton::Left) {
+                    return;
+                }
+                let sc = win_ev.scale_factor().max(0.5);
+                let lx = position.x / sc;
+                let ly = position.y / sc;
+                let cur_w = win_w() as f64;
+                let cur_h = win_h() as f64;
+                let tab_count = tabs.read().snapshots().len().min(4) as f64;
+                let drag_left_end = 108.0;
+                let drag_mid_start = 12.0 + 32.0 + 6.0 + 64.0 + 6.0 + tab_count * 124.0 + 46.0 + 6.0 + 42.0 + 6.0;
+                let drag_mid_end = (cur_w - 462.0).max(drag_mid_start);
+                if ly <= 44.0
+                    && (lx <= drag_left_end || (lx >= drag_mid_start && lx <= drag_mid_end))
+                {
+                    let _ = win_ev.drag_window();
+                } else if lx >= cur_w - 28.0 && ly >= cur_h - 28.0 {
+                    let _ = win_ev.drag_resize_window(ResizeDirection::SouthEast);
+                }
+            }
+            WinitWindowEvent::SurfaceResized(phys) => {
+                let sc = win_ev.scale_factor().max(0.5);
+                let lw = ((phys.width as f64 / sc).round() as usize).max(960);
+                let lh = ((phys.height as f64 / sc).round() as usize).max(620);
+                if win_w() != lw {
+                    win_w.set(lw);
+                }
+                if win_h() != lh {
+                    win_h.set(lh);
+                }
+                is_maximized.set(win_ev.is_maximized());
+            }
+            WinitWindowEvent::ModifiersChanged(mods) => {
+                let st = mods.state();
+                ctrl_down.set(st.control_key());
+                alt_down.set(st.alt_key());
+                shift_down.set(st.shift_key());
+            }
+            WinitWindowEvent::KeyboardInput { event, .. }
+                if event.state == WinitElementState::Pressed && !event.repeat =>
+            {
+                let ctrl = ctrl_down();
+                let alt = alt_down();
+                let shift = shift_down();
+                match &event.logical_key {
+                    WinitKey::Character(c) if ctrl && c.eq_ignore_ascii_case("t") => {
+                        let target_uri = if shift {
+                            "https://example.org"
+                        } else {
+                            "qualia://chora/universe"
+                        };
+                        let opened = tabs.write().open_tab(target_uri);
+                        if let Ok(id) = opened {
+                            tabs.write().set_active(id);
+                            omnibox_text.set(target_uri.to_string());
+                            if shift {
+                                chora_kb.send(Chora2dCommand::NavigateUrl {
+                                    url: target_uri.to_string(),
+                                    enable_js: true,
+                                });
+                            } else {
+                                w3d_kb.send(Webizen3dCommand::LoadWorldUri(target_uri.to_string()));
+                            }
+                        }
+                    }
+                    WinitKey::Character(c) if ctrl && c.eq_ignore_ascii_case("w") => {
+                        let cur = tabs.read().active_snapshot();
+                        if let Some(cur) = cur {
+                            tabs.write().close_tab(cur.id);
+                            if let Some(next) = tabs.read().active_snapshot() {
+                                omnibox_text.set(next.uri.clone());
+                                dispatch_tab_navigation(&next, &chora_kb, &w3d_kb);
+                            }
+                        }
+                    }
+                    WinitKey::Character(c) if ctrl && c.eq_ignore_ascii_case("r") => {
+                        if let Some(cur) = tabs.read().active_snapshot() {
+                            dispatch_tab_navigation(&cur, &chora_kb, &w3d_kb);
+                        }
+                    }
+                    WinitKey::Named(WinitNamedKey::F5) => {
+                        if let Some(cur) = tabs.read().active_snapshot() {
+                            dispatch_tab_navigation(&cur, &chora_kb, &w3d_kb);
+                        }
+                    }
+                    WinitKey::Character(c) if ctrl && c.eq_ignore_ascii_case("b") => {
+                        drawer.set(if drawer() == ActiveDrawer::PlaceStudio {
+                            ActiveDrawer::None
+                        } else {
+                            ActiveDrawer::PlaceStudio
+                        });
+                    }
+                    WinitKey::Named(WinitNamedKey::ArrowLeft) if alt => {
+                        let cur = tabs.read().active_snapshot();
+                        if let Some(cur) = cur
+                            && let Some(prev) = tabs.write().go_back(cur.id)
+                        {
+                            omnibox_text.set(prev.uri.clone());
+                            dispatch_tab_navigation(&prev, &chora_kb, &w3d_kb);
+                        }
+                    }
+                    WinitKey::Named(WinitNamedKey::ArrowRight) if alt => {
+                        let cur = tabs.read().active_snapshot();
+                        if let Some(cur) = cur
+                            && let Some(next) = tabs.write().go_forward(cur.id)
+                        {
+                            omnibox_text.set(next.uri.clone());
+                            dispatch_tab_navigation(&next, &chora_kb, &w3d_kb);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        });
+    }
+
+    let win_for_drag_brand = window.clone();
+    let win_for_drag_spacer = window.clone();
+    let win_for_min = window.clone();
+    let win_for_max = window.clone();
+    let win_for_resize = window.clone();
+
+    let pal = if dark_mode() {
+        OBSIDIAN_PALETTE
+    } else {
+        DAYLIGHT_PALETTE
+    };
+
+    let snapshots = tabs.read().snapshots();
+    let visible_tabs: Vec<_> = snapshots.into_iter().take(4).collect();
+    let active_tab = tabs.read().active_snapshot();
+    let active_kind = active_tab
+        .as_ref()
+        .map(|t| t.kind)
+        .unwrap_or(TabKind::World3D);
+    let can_go_back = active_tab.as_ref().is_some_and(|t| t.can_go_back);
+    let can_go_forward = active_tab.as_ref().is_some_and(|t| t.can_go_forward);
+
+    let (badge_label, badge_bg, badge_fg) = match active_tab.as_ref().map(|t| t.security_badge) {
+        Some(SecurityBadge::QualiaHumanCentric) => ("Webizen 3D", "#e0f2fe", "#0369a1"),
+        Some(SecurityBadge::TraditionalTls) => ("HTTPS", "#dcfce7", "#15803d"),
+        Some(SecurityBadge::TraditionalInsecure) => ("HTTP", "#fef3c7", "#b45309"),
+        Some(SecurityBadge::SolidPodAuthenticated) => ("Solid Pod", "#f3e8ff", "#7e22ce"),
+        None => ("Idle", "#e2e8f0", "#475569"),
+    };
+
+    let active_ext_count = ext_registry.read().active_modules().len();
+    let status_3d = webizen_3d_handle.status();
+    let status_2d = chora_2d_handle.status();
+    let p_card = personalisation.read().render_rail_card();
+    let s_card = social_web.read().render_rail_card();
+
+    let chora_for_nav = chora_2d_handle.clone();
+    let chora_for_key = chora_2d_handle.clone();
+    let chora_for_tab = chora_2d_handle.clone();
+    let chora_for_new_web = chora_2d_handle.clone();
+    let chora_for_back = chora_2d_handle.clone();
+    let chora_for_fwd = chora_2d_handle.clone();
+    let chora_for_reload = chora_2d_handle.clone();
+    let chora_for_ex = chora_2d_handle.clone();
+    let chora_for_w3 = chora_2d_handle.clone();
+    let chora_for_up = chora_2d_handle.clone();
+    let chora_for_dn = chora_2d_handle.clone();
+    let webizen_for_nav = webizen_3d_handle.clone();
+    let webizen_for_key = webizen_3d_handle.clone();
+    let webizen_for_home = webizen_3d_handle.clone();
+    let webizen_for_tab = webizen_3d_handle.clone();
+    let webizen_for_new_3d = webizen_3d_handle.clone();
+    let webizen_for_back = webizen_3d_handle.clone();
+    let webizen_for_fwd = webizen_3d_handle.clone();
+    let webizen_for_reload = webizen_3d_handle.clone();
+    let webizen_for_orbit_l = webizen_3d_handle.clone();
+    let webizen_for_orbit_r = webizen_3d_handle.clone();
+    let webizen_for_zoom_in = webizen_3d_handle.clone();
+    let webizen_for_zoom_out = webizen_3d_handle.clone();
+    let webizen_for_reset = webizen_3d_handle.clone();
+    let webizen_for_place = webizen_3d_handle.clone();
+    let webizen_for_add = webizen_3d_handle.clone();
+    let webizen_for_inst = webizen_3d_handle.clone();
+
+    let discovered_matches: Vec<_> = asset_catalog
+        .read()
+        .search(&asset_query.read(), None)
+        .into_iter()
+        .take(5)
+        .cloned()
+        .collect();
+    let placed_instances = place_project.read().instances.clone();
+    let sim_view = scenario_sim.read().current_view(&scenario_graph.read());
+    let sim_state_summary: String = scenario_sim
+        .read()
+        .state
+        .iter()
+        .map(|(k, v)| format!("{k}={v:?}"))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let scenario_issues = validate_scenario(&scenario_graph.read());
+
+    let total_w = win_w().max(960);
+    let total_h = win_h().max(620);
+    let stage_h = total_h.saturating_sub(44 + 50 + 28).max(300);
+    let obj_h = stage_h.saturating_sub(44).max(240);
+    let drawer_w: usize = 360;
+    let drawer_open = drawer() != ActiveDrawer::None;
+    let vp_w_px: usize = if drawer_open {
+        total_w.saturating_sub(drawer_w).max(400)
+    } else {
+        total_w
+    };
+    let stage_style = format!("display: flex; flex-direction: row; width: {total_w}px; height: {stage_h}px; background-color: #060b16;");
+    let vp_w_style = format!("width: {vp_w_px}px; height: {stage_h}px; display: flex; flex-direction: column; background-color: #060b16;");
+    let obj_box_style = format!("width: {vp_w_px}px; height: {obj_h}px; display: block; background-color: #060b16;");
+    let hud_row_style = format!("width: {vp_w_px}px; height: 44px; display: flex; flex-direction: row; align-items: center; padding: 0px 14px; gap: 8px; background-color: {}; border-top: 1px solid {};", pal.bar_bg, pal.border);
+    let hud_spacer_px = vp_w_px.saturating_sub(890);
+    let hud_spacer_style = format!("width: {hud_spacer_px}px; height: 1px;");
+
+    let tabs_used_px = 32 + 4 + 62 + 4 + (visible_tabs.len() * (114 + 4)) + 44 + 4 + 40 + 4;
+    let studio_group_px = 52 + 4 + 80 + 4 + 76 + 4 + 64 + 4 + 40 + 4 + 26 + 4 + 26 + 4 + 26;
+    let tab_spacer_px = total_w.saturating_sub(110 + tabs_used_px + studio_group_px).max(4);
+    let tab_spacer_style = format!("width: {tab_spacer_px}px; height: 34px;");
+
+    let root_style = format!("display: flex; flex-direction: column; width: {total_w}px; height: {total_h}px; background-color: {}; color: {}; font-family: system-ui, sans-serif; font-size: 13px; margin: 0px; padding: 0px;", pal.bar_bg, pal.text);
+    let strip_style = format!("display: flex; flex-direction: row; align-items: center; width: {total_w}px; height: 44px; padding: 0px 8px; gap: 4px; background-color: {}; border-bottom: 1px solid {};", pal.strip_bg, pal.border);
+    let nav_style = format!("display: flex; flex-direction: row; align-items: center; width: {total_w}px; height: 50px; padding: 0px 12px; gap: 8px; background-color: {}; border-bottom: 1px solid {};", pal.bar_bg, pal.border);
+    let footer_style = format!("display: flex; flex-direction: row; align-items: center; justify-content: space-between; width: {total_w}px; height: 28px; padding: 0px 14px; background-color: {}; border-top: 1px solid {}; color: {}; font-size: 11px;", pal.strip_bg, pal.border, pal.text_muted);
+
+    let badge_style = format!(
+        "display: flex; align-items: center; justify-content: center; width: 92px; height: 28px; border-radius: 14px; background-color: {badge_bg}; color: {badge_fg}; font-size: 11px;"
+    );
+
+    let back_color = if can_go_back { pal.text } else { pal.text_muted };
+    let fwd_color = if can_go_forward { pal.text } else { pal.text_muted };
+    let back_style = format!("display: flex; align-items: center; justify-content: center; width: 32px; height: 34px; border-radius: 8px; background-color: {}; border: 1px solid {}; color: {back_color}; font-size: 13px;", pal.btn_bg, pal.border);
+    let fwd_style = format!("display: flex; align-items: center; justify-content: center; width: 32px; height: 34px; border-radius: 8px; background-color: {}; border: 1px solid {}; color: {fwd_color}; font-size: 13px;", pal.btn_bg, pal.border);
+    let reload_style = format!("display: flex; align-items: center; justify-content: center; width: 32px; height: 34px; border-radius: 8px; background-color: {}; border: 1px solid {}; color: {}; font-size: 13px;", pal.btn_bg, pal.border, pal.text);
+    let home_style = format!("display: flex; align-items: center; justify-content: center; width: 54px; height: 34px; border-radius: 8px; background-color: {}; border: 1px solid {}; color: {}; font-size: 12px;", pal.btn_bg, pal.border, pal.text);
+
+    let omnibox_wrap_w = total_w.saturating_sub(24 + 32 + 8 + 32 + 8 + 32 + 8 + 54 + 8 + 80 + 8 + 72 + 16).max(320);
+    let omnibox_input_w = omnibox_wrap_w.saturating_sub(16 + 92 + 8 + 54 + 8).max(140);
+    let omnibox_wrap_style = format!("display: flex; flex-direction: row; align-items: center; width: {omnibox_wrap_w}px; height: 36px; border-radius: 18px; background-color: {}; border: 1px solid {}; padding: 0px 8px; gap: 8px;", pal.input_bg, pal.border);
+    let omnibox_input_style = format!("width: {omnibox_input_w}px; height: 28px; border-radius: 12px; background-color: {}; border: 0px solid transparent; color: {}; font-size: 13px; padding: 4px 8px;", pal.input_bg, pal.text);
+
+    let btn_browse_style = pill_btn_style(54, drawer() == ActiveDrawer::None, "#0284c7", pal);
+    let btn_place_style = pill_btn_style(84, drawer() == ActiveDrawer::PlaceStudio, "#0369a1", pal);
+    let btn_synth_style = pill_btn_style(78, drawer() == ActiveDrawer::SynthLlm, "#7c3aed", pal);
+    let btn_scen_style = pill_btn_style(68, drawer() == ActiveDrawer::ScenarioStudio, "#0f766e", pal);
+    let btn_pers_style = pill_btn_style(80, drawer() == ActiveDrawer::Personalisation, "#0284c7", pal);
+    let btn_soc_style = pill_btn_style(72, drawer() == ActiveDrawer::SocialWeb, "#7c3aed", pal);
+
+    let drawer_style = format!("width: {drawer_w}px; height: {stage_h}px; display: flex; flex-direction: column; gap: 10px; padding: 12px; background-color: {}; border-left: 1px solid {};", pal.surface, pal.border);
+    let card_style = format!("display: flex; flex-direction: column; width: 336px; gap: 6px; padding: 12px; border-radius: 12px; background-color: {}; border: 1px solid {};", pal.card_bg, pal.border);
+    let field_style = format!("width: 310px; height: 30px; border-radius: 8px; padding: 4px 10px; background-color: {}; border: 1px solid {}; color: {}; font-size: 12px;", pal.input_bg, pal.border, pal.text);
+    let soft_btn_style = format!("width: 310px; height: 30px; border-radius: 8px; background-color: {}; border: 1px solid {}; color: {}; font-size: 12px;", pal.btn_bg, pal.border, pal.text);
+    let hud_btn_style = format!("display: flex; align-items: center; justify-content: center; width: 82px; height: 28px; border-radius: 7px; background-color: {}; border: 1px solid {}; color: {}; font-size: 11px;", pal.btn_bg, pal.border, pal.text);
+
+    let picked_label = status_3d
+        .selected_node_label
+        .as_deref()
+        .unwrap_or("Drag to orbit · Scroll to zoom · Click any 3D orb");
+
+    rsx! {
+        div {
+            style: "{root_style}",
+
+            // =================================================================
+            // ROW 1: CUSTOM FRAMELESS TITLEBAR + ANIMATED 3D EMBLEM + TABS (44px)
+            // =================================================================
+            div {
+                style: "{strip_style}",
+
+                // Live 60fps Animated 3D Holographic Webizen Emblem
+                div {
+                    style: "width: 32px; height: 32px; border-radius: 16px; display: block;",
+                    object {
+                        "data": brand_3d_icon_attr.clone(),
+                        style: "width: 32px; height: 32px; display: block;",
+                    }
+                }
+
+                div {
+                    style: "display: flex; align-items: center; justify-content: center; width: 64px; height: 30px; border-radius: 8px; background-color: #0284c7; color: #ffffff; font-size: 13px;",
+                    onmousedown: move |_| {
+                        let _ = win_for_drag_brand.drag_window();
+                    },
+                    "Webizen"
+                }
+
+                for tab in visible_tabs {
+                    {
+                        let bg = if tab.active { pal.tab_active_bg } else { pal.tab_inactive_bg };
+                        let brd = if tab.active { pal.accent } else { pal.border };
+                        let fg = if tab.active { pal.text } else { pal.text_muted };
+                        let pill_style = format!("display: flex; flex-direction: row; align-items: center; width: 118px; height: 32px; border-radius: 9px; padding: 0px 4px; gap: 2px; background-color: {bg}; border: 1px solid {brd};");
+                        let lbl_style = format!("width: 88px; height: 26px; background-color: transparent; border: 0px solid transparent; color: {fg}; font-size: 11px; padding: 0px 2px;");
+                        let w3d_t = webizen_for_tab.clone();
+                        let ch_t = chora_for_tab.clone();
+                        let tab_click = tab.clone();
+                        let tab_id_close = tab.id;
+                        rsx! {
+                            div {
+                                key: "{tab.id.0}",
+                                style: "{pill_style}",
+
+                                button {
+                                    style: "{lbl_style}",
+                                    onclick: move |_| {
+                                        tabs.write().set_active(tab_click.id);
+                                        omnibox_text.set(tab_click.uri.clone());
+                                        dispatch_tab_navigation(&tab_click, &ch_t, &w3d_t);
+                                    },
+                                    {match tab.kind {
+                                        TabKind::World3D => format!("3D · {}", short_title(&tab.title)),
+                                        TabKind::Web2D => format!("WEB · {}", short_title(&tab.title)),
+                                        TabKind::HybridSpatialWeb => format!("HYB · {}", short_title(&tab.title)),
+                                    }}
+                                }
+
+                                button {
+                                    style: "width: 22px; height: 22px; border-radius: 6px; background-color: transparent; border: 0px solid transparent; color: #64748b; font-size: 12px; padding: 0px;",
+                                    onclick: move |_| {
+                                        tabs.write().close_tab(tab_id_close);
+                                        if let Some(cur) = tabs.read().active_snapshot() {
+                                            omnibox_text.set(cur.uri);
+                                        }
+                                    },
+                                    "x"
+                                }
+                            }
+                        }
+                    }
+                }
+
+                button {
+                    style: "display: flex; align-items: center; justify-content: center; width: 46px; height: 30px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: #15803d; font-size: 11px;",
+                    onclick: move |_| {
+                        let opened = tabs.write().open_tab("https://example.org");
+                        if let Ok(id) = opened {
+                            tabs.write().set_active(id);
+                            omnibox_text.set("https://example.org".to_string());
+                            chora_for_new_web.send(Chora2dCommand::NavigateUrl {
+                                url: "https://example.org".to_string(),
+                                enable_js: true,
+                            });
+                        }
+                    },
+                    "+ Web"
+                }
+
+                button {
+                    style: "display: flex; align-items: center; justify-content: center; width: 42px; height: 30px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: #0284c7; font-size: 11px;",
+                    onclick: move |_| {
+                        let opened = tabs.write().open_tab("qualia://chora/universe");
+                        if let Ok(id) = opened {
+                            tabs.write().set_active(id);
+                            omnibox_text.set("qualia://chora/universe".to_string());
+                            webizen_for_new_3d.send(Webizen3dCommand::LoadWorldUri(
+                                "qualia://chora/universe".to_string(),
+                            ));
+                        }
+                    },
+                    "+ 3D"
+                }
+
+                // Draggable frameless titlebar grip
+                div {
+                    style: "{tab_spacer_style}",
+                    onmousedown: move |_| {
+                        let _ = win_for_drag_spacer.drag_window();
+                    },
+                }
+
+                button {
+                    style: "{btn_browse_style}",
+                    onclick: move |_| drawer.set(ActiveDrawer::None),
+                    "Browse"
+                }
+                button {
+                    style: "{btn_place_style}",
+                    onclick: move |_| {
+                        drawer.set(if drawer() == ActiveDrawer::PlaceStudio {
+                            ActiveDrawer::None
+                        } else {
+                            ActiveDrawer::PlaceStudio
+                        });
+                    },
+                    "Place Studio"
+                }
+                button {
+                    style: "{btn_synth_style}",
+                    onclick: move |_| {
+                        drawer.set(if drawer() == ActiveDrawer::SynthLlm {
+                            ActiveDrawer::None
+                        } else {
+                            ActiveDrawer::SynthLlm
+                        });
+                    },
+                    "Synth & LLM"
+                }
+                button {
+                    style: "{btn_scen_style}",
+                    onclick: move |_| {
+                        drawer.set(if drawer() == ActiveDrawer::ScenarioStudio {
+                            ActiveDrawer::None
+                        } else {
+                            ActiveDrawer::ScenarioStudio
+                        });
+                    },
+                    "Scenario"
+                }
+                button {
+                    style: "display: flex; align-items: center; justify-content: center; width: 42px; height: 30px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text_muted}; font-size: 11px;",
+                    onclick: move |_| dark_mode.toggle(),
+                    if dark_mode() { "Light" } else { "Dark" }
+                }
+                button {
+                    style: "display: flex; align-items: center; justify-content: center; width: 26px; height: 30px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text}; font-size: 13px;",
+                    onclick: move |_| {
+                        win_for_min.set_minimized(true);
+                    },
+                    "_"
+                }
+                button {
+                    style: "display: flex; align-items: center; justify-content: center; width: 26px; height: 30px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text}; font-size: 12px;",
+                    onclick: move |_| {
+                        let next = !win_for_max.is_maximized();
+                        win_for_max.set_maximized(next);
+                        is_maximized.set(next);
+                    },
+                    if is_maximized() { "[]" } else { "+" }
+                }
+                button {
+                    style: "display: flex; align-items: center; justify-content: center; width: 26px; height: 30px; border-radius: 8px; background-color: #fee2e2; border: 1px solid #fca5a5; color: #b91c1c; font-size: 13px;",
+                    onclick: move |_| -> () { std::process::exit(0); },
+                    "x"
+                }
+            }
+
+            // =================================================================
+            // ROW 2: NAVIGATION BAR & SINGLE-PILL OMNIBOX (50px)
+            // =================================================================
+            div {
+                style: "{nav_style}",
+
+                button {
+                    style: "{back_style}",
+                    onclick: move |_| {
+                        let cur = tabs.read().active_snapshot();
+                        if let Some(cur) = cur
+                            && let Some(prev) = tabs.write().go_back(cur.id)
+                        {
+                            omnibox_text.set(prev.uri.clone());
+                            dispatch_tab_navigation(&prev, &chora_for_back, &webizen_for_back);
+                        }
+                    },
+                    "<"
+                }
+                button {
+                    style: "{fwd_style}",
+                    onclick: move |_| {
+                        let cur = tabs.read().active_snapshot();
+                        if let Some(cur) = cur
+                            && let Some(next) = tabs.write().go_forward(cur.id)
+                        {
+                            omnibox_text.set(next.uri.clone());
+                            dispatch_tab_navigation(&next, &chora_for_fwd, &webizen_for_fwd);
+                        }
+                    },
+                    ">"
+                }
+                button {
+                    style: "{reload_style}",
+                    onclick: move |_| {
+                        if let Some(cur) = tabs.read().active_snapshot() {
+                            dispatch_tab_navigation(&cur, &chora_for_reload, &webizen_for_reload);
+                        }
+                    },
+                    "R"
+                }
+                button {
+                    style: "{home_style}",
+                    onclick: move |_| {
+                        if let Ok(snap) = tabs.write().navigate_active("https://webizen.au") {
+                            omnibox_text.set(snap.uri.clone());
+                            webizen_for_home.send(Webizen3dCommand::LoadWorldUri(snap.uri));
+                        }
+                    },
+                    "Home"
+                }
+
+                // Single Unified Rounded Omnibox Pill with live painted <input> text & caret!
+                div {
+                    style: "{omnibox_wrap_style}",
+
+                    div {
+                        style: "{badge_style}",
+                        "{badge_label}"
+                    }
+
+                    input {
+                        style: "{omnibox_input_style}",
+                        value: "{omnibox_text}",
+                        oninput: move |evt| omnibox_text.set(evt.value()),
+                        onkeydown: move |evt| {
+                            if evt.code() == Code::Enter {
+                                let target = omnibox_text.read().clone();
+                                if let Ok(snap) = tabs.write().navigate_active(&target) {
+                                    omnibox_text.set(snap.uri.clone());
+                                    match snap.kind {
+                                        TabKind::Web2D => {
+                                            chora_for_key.send(Chora2dCommand::NavigateUrl {
+                                                url: snap.uri,
+                                                enable_js: true,
+                                            });
+                                        }
+                                        TabKind::World3D | TabKind::HybridSpatialWeb => {
+                                            webizen_for_key.send(Webizen3dCommand::LoadWorldUri(snap.uri));
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    }
+
+                    button {
+                        style: "display: flex; align-items: center; justify-content: center; width: 54px; height: 28px; border-radius: 14px; background-color: #0284c7; border: 0px solid transparent; color: #ffffff; font-size: 12px;",
+                        onclick: move |_| {
+                            let target = omnibox_text.read().clone();
+                            if let Ok(snap) = tabs.write().navigate_active(&target) {
+                                omnibox_text.set(snap.uri.clone());
+                                match snap.kind {
+                                    TabKind::Web2D => {
+                                        chora_for_nav.send(Chora2dCommand::NavigateUrl {
+                                            url: snap.uri,
+                                            enable_js: true,
+                                        });
+                                    }
+                                    TabKind::World3D | TabKind::HybridSpatialWeb => {
+                                        webizen_for_nav.send(Webizen3dCommand::LoadWorldUri(snap.uri));
+                                    }
+                                }
+                            }
+                        },
+                        "Go"
+                    }
+                }
+
+                button {
+                    style: "{btn_pers_style}",
+                    onclick: move |_| {
+                        drawer.set(if drawer() == ActiveDrawer::Personalisation {
+                            ActiveDrawer::None
+                        } else {
+                            ActiveDrawer::Personalisation
+                        });
+                    },
+                    "Personal"
+                }
+
+                button {
+                    style: "{btn_soc_style}",
+                    onclick: move |_| {
+                        drawer.set(if drawer() == ActiveDrawer::SocialWeb {
+                            ActiveDrawer::None
+                        } else {
+                            ActiveDrawer::SocialWeb
+                        });
+                    },
+                    "Social"
+                }
+            }
+
+            // =================================================================
+            // ROW 3: MAIN STAGE (738px) — LIVE GPU 2D OR 3D VIEWPORT + DRAWER
+            // =================================================================
+            div {
+                style: "{stage_style}",
+
+                div {
+                    style: "{vp_w_style}",
+
+                    if active_kind == TabKind::Web2D {
+                        div {
+                            style: "{obj_box_style}",
+                            object {
+                                "data": chora_2d_attr.clone(),
+                                style: "{obj_box_style}",
+                            }
+                        }
+
+                        div {
+                            style: "{hud_row_style}",
+
+                            button {
+                                style: "width: 112px; height: 28px; border-radius: 7px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: #15803d; font-size: 11px;",
+                                onclick: move |_| {
+                                    omnibox_text.set("https://example.org".to_string());
+                                    chora_for_ex.send(Chora2dCommand::NavigateUrl {
+                                        url: "https://example.org".to_string(),
+                                        enable_js: true,
+                                    });
+                                },
+                                "Load example.org"
+                            }
+                            button {
+                                style: "width: 96px; height: 28px; border-radius: 7px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text}; font-size: 11px;",
+                                onclick: move |_| {
+                                    omnibox_text.set("https://www.w3.org".to_string());
+                                    chora_for_w3.send(Chora2dCommand::NavigateUrl {
+                                        url: "https://www.w3.org".to_string(),
+                                        enable_js: true,
+                                    });
+                                },
+                                "Load w3.org"
+                            }
+                            button {
+                                style: "{hud_btn_style}",
+                                onclick: move |_| chora_for_up.send(Chora2dCommand::ScrollBy { dx: 0.0, dy: -160.0 }),
+                                "Scroll Up"
+                            }
+                            button {
+                                style: "{hud_btn_style}",
+                                onclick: move |_| chora_for_dn.send(Chora2dCommand::ScrollBy { dx: 0.0, dy: 160.0 }),
+                                "Scroll Down"
+                            }
+
+                            div { style: "{hud_spacer_style}" }
+
+                            span {
+                                style: "color: {pal.text_muted}; font-size: 12px;",
+                                if let Some(href) = status_2d.hovered_link.as_deref() {
+                                    "Link -> {href}"
+                                } else {
+                                    "Chora 2D: {status_2d.frame_width}x{status_2d.frame_height} · {status_2d.stylesheets_loaded} CSS · {status_2d.links.len()} links"
+                                }
+                            }
+                        }
+                    } else {
+                        div {
+                            style: "{obj_box_style}",
+                            object {
+                                "data": webizen_3d_attr.clone(),
+                                style: "{obj_box_style}",
+                            }
+                        }
+
+                        div {
+                            style: "{hud_row_style}",
+
+                            button {
+                                style: "{hud_btn_style}",
+                                onclick: move |_| webizen_for_orbit_l.send(Webizen3dCommand::OrbitDelta { yaw_rad: -0.25, pitch_rad: 0.0 }),
+                                "Orbit Left"
+                            }
+                            button {
+                                style: "{hud_btn_style}",
+                                onclick: move |_| webizen_for_orbit_r.send(Webizen3dCommand::OrbitDelta { yaw_rad: 0.25, pitch_rad: 0.0 }),
+                                "Orbit Right"
+                            }
+                            button {
+                                style: "width: 68px; height: 28px; border-radius: 7px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text}; font-size: 11px;",
+                                onclick: move |_| webizen_for_zoom_in.send(Webizen3dCommand::DollyDelta(-0.6)),
+                                "Zoom +"
+                            }
+                            button {
+                                style: "width: 68px; height: 28px; border-radius: 7px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text}; font-size: 11px;",
+                                onclick: move |_| webizen_for_zoom_out.send(Webizen3dCommand::DollyDelta(0.6)),
+                                "Zoom -"
+                            }
+                            button {
+                                style: "width: 72px; height: 28px; border-radius: 7px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text_muted}; font-size: 11px;",
+                                onclick: move |_| webizen_for_reset.send(Webizen3dCommand::ResetCamera),
+                                "Reset"
+                            }
+
+                            div { style: "{hud_spacer_style}" }
+
+                            span {
+                                style: "color: #0284c7; font-size: 12px;",
+                                "{picked_label}"
+                            }
+                        }
+                    }
+                }
+
+                // =============================================================
+                // CONTEXTUAL RIGHT DRAWER (360px x 738px — ROUNDED CARDS)
+                // =============================================================
+                if drawer_open {
+                    aside {
+                        style: "{drawer_style}",
+
+                        if drawer() == ActiveDrawer::PlaceStudio {
+                            div {
+                                style: "{card_style}",
+                                span { style: "color: #0284c7; font-size: 11px;", "1. FIND A PLACE" }
+                                for p in places.read().clone() {
+                                    {
+                                        let w3d = webizen_for_place.clone();
+                                        let btn_s = soft_btn_style.clone();
+                                        rsx! {
+                                            button {
+                                                style: "{btn_s}",
+                                                onclick: move |_| {
+                                                    let proj = PlaceManifoldProject::new(p.clone());
+                                                    w3d.send(Webizen3dCommand::SetScene(proj.to_render_scene()));
+                                                    omnibox_text.set(p.place_uri.clone());
+                                                    place_status_msg.set(format!("Active: {} ({:.3}, {:.3})", p.name, p.coordinate.latitude, p.coordinate.longitude));
+                                                    place_project.set(proj);
+                                                },
+                                                "{p.name}"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            div {
+                                style: "{card_style}",
+                                span { style: "color: #059669; font-size: 11px;", "2. MULTI-REPO ASSET DISCOVERY" }
+                                button {
+                                    style: "width: 310px; height: 32px; border-radius: 8px; background-color: #0284c7; border: 0px solid transparent; color: #ffffff; font-size: 12px;",
+                                    onclick: move |_| {
+                                        let count = asset_catalog.write().scan_all(80);
+                                        place_status_msg.set(format!("Indexed {count} assets across local repos."));
+                                    },
+                                    "Scan Local Asset Repositories"
+                                }
+                                input {
+                                    style: "{field_style}",
+                                    value: "{asset_query}",
+                                    oninput: move |evt| asset_query.set(evt.value()),
+                                }
+                                for asset in discovered_matches {
+                                    {
+                                        let w3d = webizen_for_add.clone();
+                                        let btn_s = soft_btn_style.clone();
+                                        rsx! {
+                                            button {
+                                                style: "{btn_s}",
+                                                onclick: move |_| {
+                                                    let (scene, placed_pos, placed_id) = {
+                                                        let mut proj = place_project.write();
+                                                        let inst = proj.add_discovered_asset(&asset);
+                                                        let p = inst.transform.position;
+                                                        let id = inst.instance_id.clone();
+                                                        (
+                                                            proj.to_render_scene(),
+                                                            [p[0] as f32, p[1] as f32, p[2] as f32],
+                                                            id,
+                                                        )
+                                                    };
+                                                    w3d.send(Webizen3dCommand::SetScene(scene));
+                                                    if let Some(artifact_path) = &asset.primary_artifact {
+                                                        let p_str = artifact_path.to_string_lossy().to_ascii_lowercase();
+                                                        if p_str.ends_with(".10d") || p_str.ends_with(".hmc") {
+                                                            let tint = if asset.repo_name == "eco-intent" {
+                                                                [0.28, 0.78, 0.42]
+                                                            } else {
+                                                                [0.72, 0.62, 0.48]
+                                                            };
+                                                            w3d.send(Webizen3dCommand::Load10dAssetInstance {
+                                                                id: placed_id,
+                                                                path: artifact_path.clone(),
+                                                                position: placed_pos,
+                                                                scale: 1.25,
+                                                                tint,
+                                                            });
+                                                        }
+                                                    }
+                                                    place_status_msg.set(format!("Added [{}] {} into 3D Place", asset.repo_name, asset.display_name));
+                                                },
+                                                "+ [{asset.repo_name}] {asset.display_name}"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !placed_instances.is_empty() {
+                                div {
+                                    style: "{card_style}",
+                                    span { style: "color: #7c3aed; font-size: 11px;", "PLACED INSTANCES ({placed_instances.len()})" }
+                                    for inst in placed_instances.into_iter().take(3) {
+                                        {
+                                            let w3d_n = webizen_for_inst.clone();
+                                            let w3d_r = webizen_for_inst.clone();
+                                            let id_n = inst.instance_id.clone();
+                                            let id_r = inst.instance_id.clone();
+                                            rsx! {
+                                                div {
+                                                    style: "display: flex; flex-direction: row; align-items: center; width: 310px; gap: 4px;",
+                                                    span { style: "width: 182px; color: {pal.text}; font-size: 11px;", "{inst.asset_slug}" }
+                                                    button {
+                                                        style: "width: 60px; height: 24px; border-radius: 6px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: #0284c7; font-size: 10px;",
+                                                        onclick: move |_| {
+                                                            let scene = {
+                                                                let mut proj = place_project.write();
+                                                                proj.nudge_instance(&id_n, 0.35, 0.1, 0.0);
+                                                                proj.to_render_scene()
+                                                            };
+                                                            w3d_n.send(Webizen3dCommand::SetScene(scene));
+                                                        },
+                                                        "Move +X"
+                                                    }
+                                                    button {
+                                                        style: "width: 60px; height: 24px; border-radius: 6px; background-color: #fee2e2; border: 1px solid #fca5a5; color: #b91c1c; font-size: 10px;",
+                                                        onclick: move |_| {
+                                                            let scene = {
+                                                                let mut proj = place_project.write();
+                                                                proj.remove_instance(&id_r);
+                                                                proj.to_render_scene()
+                                                            };
+                                                            w3d_r.send(Webizen3dCommand::SetScene(scene));
+                                                        },
+                                                        "Remove"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            div {
+                                style: "{card_style}",
+                                span { style: "color: #d97706; font-size: 11px;", "3. SAVE LOCALLY & PUBLISH" }
+                                p { style: "margin: 0px; color: {pal.text_muted}; font-size: 11px;", "{place_status_msg}" }
+                                button {
+                                    style: "width: 310px; height: 32px; border-radius: 8px; background-color: #059669; border: 0px solid transparent; color: #ffffff; font-size: 12px;",
+                                    onclick: move |_| {
+                                        let slug = place_project.read().place.slug.clone();
+                                        let save_dir = PathBuf::from(r"C:\github\webizen-browser\saved-places").join(&slug);
+                                        let vibe_src = compile_to_vibescript(&scenario_graph.read());
+                                        let n3_src = compile_to_n3(&scenario_graph.read());
+                                        match place_project.write().save_locally(&save_dir, Some(&vibe_src), Some(&n3_src)) {
+                                            Ok(dir) => place_status_msg.set(format!("Saved -> {}", dir.display())),
+                                            Err(e) => place_status_msg.set(format!("Save error: {e}")),
+                                        }
+                                    },
+                                    "Save Place Locally (.q42 + .vibe + .n3)"
+                                }
+                                button {
+                                    style: "width: 310px; height: 32px; border-radius: 8px; background-color: #7c3aed; border: 0px solid transparent; color: #ffffff; font-size: 12px;",
+                                    onclick: move |_| {
+                                        let job = PlacePublishJob::queue(&place_project.read(), PublishTarget::WebizenHostQcdn);
+                                        let summary = if job.validation.passed {
+                                            format!("Queued {} for Synth seal & publish.", job.job_id)
+                                        } else {
+                                            format!("Blockers: {}", job.validation.blockers.join("; "))
+                                        };
+                                        place_status_msg.set(summary);
+                                        last_publish_job.set(Some(job));
+                                    },
+                                    "Queue for Processing & Online Publish"
+                                }
+                            }
+                        }
+
+                        if drawer() == ActiveDrawer::SynthLlm {
+                            div {
+                                style: "{card_style}",
+                                span { style: "color: #7c3aed; font-size: 11px;", "LOCAL OR ONLINE LLM ASSISTANT" }
+                                div {
+                                    style: "display: flex; flex-direction: row; width: 310px; gap: 6px;",
+                                    button {
+                                        style: "width: 99px; height: 30px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text}; font-size: 11px;",
+                                        onclick: move |_| {
+                                            synth_session.write().llm = LlmProviderConfig::local_etalon_default();
+                                            synth_status_msg.set("Local Etalon .p64 active".to_string());
+                                        },
+                                        "Etalon .p64"
+                                    }
+                                    button {
+                                        style: "width: 99px; height: 30px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text}; font-size: 11px;",
+                                        onclick: move |_| {
+                                            synth_session.write().llm = LlmProviderConfig::local_qualia_daemon_default();
+                                            synth_status_msg.set("QualiaDB local daemon active (127.0.0.1:4242)".to_string());
+                                        },
+                                        "Qualia LLM"
+                                    }
+                                    button {
+                                        style: "width: 99px; height: 30px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: #d97706; font-size: 11px;",
+                                        onclick: move |_| {
+                                            let mut cfg = LlmProviderConfig::online_template();
+                                            cfg.online_enabled = true;
+                                            synth_session.write().llm = cfg;
+                                            synth_status_msg.set("Online LLM enabled (WEBIZEN_LLM_API_KEY)".to_string());
+                                        },
+                                        "Online API"
+                                    }
+                                }
+                                p { style: "margin: 0px; color: {pal.text_muted}; font-size: 11px;", "Model: {synth_session.read().llm.model_name}" }
+                            }
+
+                            div {
+                                style: "{card_style}",
+                                span { style: "color: #0284c7; font-size: 11px;", "SYNTH ASSET GENERATOR / UPDATER" }
+                                input {
+                                    style: "{field_style}",
+                                    value: "{synth_slug_input}",
+                                    oninput: move |evt| synth_slug_input.set(evt.value()),
+                                }
+                                input {
+                                    style: "{field_style}",
+                                    value: "{synth_prompt_input}",
+                                    oninput: move |evt| synth_prompt_input.set(evt.value()),
+                                }
+                                div {
+                                    style: "display: flex; flex-direction: row; width: 310px; gap: 6px;",
+                                    button {
+                                        style: "width: 152px; height: 32px; border-radius: 8px; background-color: #7c3aed; border: 0px solid transparent; color: #ffffff; font-size: 12px;",
+                                        onclick: move |_| {
+                                            let slug = synth_slug_input.read().clone();
+                                            let prompt = synth_prompt_input.read().clone();
+                                            match synth_session.write().draft_asset_task(SynthActionKind::CreateNewAsset, &slug, "poiesis", &prompt) {
+                                                Ok(task) => {
+                                                    synth_status_msg.set(task.status_summary.clone());
+                                                    synth_output_preview.set(task.generated_vibe_source.clone());
+                                                }
+                                                Err(e) => synth_status_msg.set(format!("Error: {e}")),
+                                            }
+                                        },
+                                        "Create Asset .vibe"
+                                    }
+                                    button {
+                                        style: "width: 152px; height: 32px; border-radius: 8px; background-color: #0284c7; border: 0px solid transparent; color: #ffffff; font-size: 12px;",
+                                        onclick: move |_| {
+                                            let prompt = synth_prompt_input.read().clone();
+                                            match synth_session.read().generate_with_llm(
+                                                "You are a Webizen AI Synth assistant. Output concise VibeScript capability.invoke code.",
+                                                &prompt,
+                                            ) {
+                                                Ok(reply) => {
+                                                    synth_status_msg.set("Live LLM response received.".to_string());
+                                                    synth_output_preview.set(reply);
+                                                }
+                                                Err(e) => synth_status_msg.set(format!("LLM: {e}")),
+                                            }
+                                        },
+                                        "Call Live LLM"
+                                    }
+                                }
+                                div {
+                                    style: "display: flex; flex-direction: row; width: 310px; gap: 6px;",
+                                    button {
+                                        style: "width: 152px; height: 28px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text}; font-size: 11px;",
+                                        onclick: move |_| {
+                                            match synth_session.read().find_morphisms_cli("manifold") {
+                                                Ok(out) => {
+                                                    synth_status_msg.set("Synth CLI morphism lookup succeeded.".to_string());
+                                                    synth_output_preview.set(out.chars().take(420).collect());
+                                                }
+                                                Err(e) => synth_status_msg.set(format!("Synth CLI: {e}")),
+                                            }
+                                        },
+                                        "Query Synth CLI"
+                                    }
+                                    button {
+                                        style: "width: 152px; height: 28px; border-radius: 8px; background-color: #059669; border: 0px solid transparent; color: #ffffff; font-size: 11px;",
+                                        onclick: move |_| {
+                                            let slug = synth_slug_input.read().clone();
+                                            let code = synth_output_preview.read().clone();
+                                            if code.trim().is_empty() {
+                                                synth_status_msg.set("Generate .vibe or LLM code first.".to_string());
+                                            } else {
+                                                let place_slug = place_project.read().place.slug.clone();
+                                                let out_dir = PathBuf::from(r"C:\github\webizen-browser\saved-places")
+                                                    .join(&place_slug)
+                                                    .join("assets");
+                                                let _ = std::fs::create_dir_all(&out_dir);
+                                                let file_path = out_dir.join(format!("{slug}.vibe"));
+                                                match std::fs::write(&file_path, &code) {
+                                                    Ok(_) => synth_status_msg.set(format!("Saved asset -> {}", file_path.display())),
+                                                    Err(e) => synth_status_msg.set(format!("Write error: {e}")),
+                                                }
+                                            }
+                                        },
+                                        "Save to Active Place"
+                                    }
+                                }
+                                p { style: "margin: 0px; color: {pal.text_muted}; font-size: 11px;", "{synth_status_msg}" }
+                                if !synth_output_preview.read().is_empty() {
+                                    div {
+                                        style: "width: 310px; padding: 8px; border-radius: 8px; background-color: {pal.input_bg}; border: 1px solid {pal.border}; color: {pal.text}; font-size: 11px;",
+                                        "{synth_output_preview}"
+                                    }
+                                }
+                            }
+                        }
+
+                        if drawer() == ActiveDrawer::ScenarioStudio {
+                            div {
+                                style: "{card_style}",
+                                span { style: "color: #0f766e; font-size: 11px;", "SCENARIO, DIALOGUE & BRANCHING LOGIC" }
+                                p { style: "margin: 0px; color: {pal.text}; font-size: 13px;", "{scenario_graph.read().title}" }
+                                p { style: "margin: 0px; color: {pal.text_muted}; font-size: 11px;", "Nodes: {scenario_graph.read().nodes.len()} · Triggers: {scenario_graph.read().triggers.len()} · Issues: {scenario_issues.len()}" }
+
+                                input {
+                                    style: "{field_style}",
+                                    value: "{new_node_id}",
+                                    oninput: move |evt| new_node_id.set(evt.value()),
+                                }
+                                input {
+                                    style: "{field_style}",
+                                    value: "{new_node_line}",
+                                    oninput: move |evt| new_node_line.set(evt.value()),
+                                }
+                                div {
+                                    style: "display: flex; flex-direction: row; width: 310px; gap: 6px;",
+                                    button {
+                                        style: "width: 152px; height: 30px; border-radius: 8px; background-color: #0f766e; border: 0px solid transparent; color: #ffffff; font-size: 11px;",
+                                        onclick: move |_| {
+                                            let nid = new_node_id.read().clone();
+                                            let line = new_node_line.read().clone();
+                                            scenario_graph.write().add_node(DialogueNode {
+                                                node_id: nid,
+                                                speaker_actor_id: "steward".to_string(),
+                                                line_text: line,
+                                                tone: "collaborative".to_string(),
+                                                entry_effects: vec![],
+                                                choices: vec![],
+                                            });
+                                        },
+                                        "+ Add Dialogue Node"
+                                    }
+                                    button {
+                                        style: "width: 152px; height: 30px; border-radius: 8px; background-color: #0284c7; border: 0px solid transparent; color: #ffffff; font-size: 11px;",
+                                        onclick: move |_| {
+                                            let cur_node = sim_view
+                                                .current_node_id
+                                                .clone()
+                                                .unwrap_or_else(|| "welcome".to_string());
+                                            let target = new_node_id.read().clone();
+                                            scenario_graph.write().add_choice_to_node(
+                                                &cur_node,
+                                                DialogueChoice {
+                                                    choice_id: format!("branch-{target}"),
+                                                    label: format!("Explore -> {target}"),
+                                                    condition: LogicExpr::Always,
+                                                    effects: vec![StateEffect::AddCounter {
+                                                        key: "community_trust".to_string(),
+                                                        delta: 1,
+                                                    }],
+                                                    next_node_id: Some(target),
+                                                },
+                                            );
+                                        },
+                                        "+ Link Branch Choice"
+                                    }
+                                }
+                                button {
+                                    style: "{soft_btn_style}",
+                                    onclick: move |_| {
+                                        let target_node = new_node_id.read().clone();
+                                        let entity = status_3d
+                                            .selected_node_label
+                                            .clone()
+                                            .unwrap_or_else(|| place_project.read().place.place_uri.clone());
+                                        let trig_id = format!("trig-{}", scenario_graph.read().triggers.len() + 1);
+                                        scenario_graph.write().triggers.push(EnvironmentTrigger {
+                                            trigger_id: trig_id,
+                                            kind: TriggerKind::OnPick3dEntity {
+                                                instance_id: entity,
+                                            },
+                                            condition: LogicExpr::Always,
+                                            start_dialogue_node: Some(target_node),
+                                            effects: vec![],
+                                        });
+                                    },
+                                    "+ Bind Trigger to Selected 3D Entity"
+                                }
+                                div {
+                                    style: "display: flex; flex-direction: row; width: 310px; gap: 6px;",
+                                    button {
+                                        style: "width: 152px; height: 28px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: #0284c7; font-size: 11px;",
+                                        onclick: move |_| compiled_preview.set(compile_to_vibescript(&scenario_graph.read())),
+                                        "Export .vibe"
+                                    }
+                                    button {
+                                        style: "width: 152px; height: 28px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: #7c3aed; font-size: 11px;",
+                                        onclick: move |_| compiled_preview.set(compile_to_n3(&scenario_graph.read())),
+                                        "Export .n3"
+                                    }
+                                }
+                            }
+
+                            div {
+                                style: "{card_style}",
+                                span { style: "color: #0284c7; font-size: 11px;", "LIVE DIALOGUE & WORLD-STATE SIMULATOR" }
+                                p { style: "margin: 0px; color: #059669; font-size: 11px;", "State: {sim_state_summary}" }
+                                p { style: "margin: 0px; color: {pal.text}; font-size: 12px;", "{sim_view.speaker}: {sim_view.line_text}" }
+                                for ch in sim_view.choices {
+                                    {
+                                        let c_style = if ch.unlocked {
+                                            format!("width: 310px; height: 30px; border-radius: 8px; background-color: {}; border: 1px solid #0284c7; color: {}; font-size: 11px;", pal.btn_bg, pal.text)
+                                        } else {
+                                            format!("width: 310px; height: 30px; border-radius: 8px; background-color: {}; border: 1px solid {}; color: {}; font-size: 11px;", pal.input_bg, pal.border, pal.text_muted)
+                                        };
+                                        rsx! {
+                                            button {
+                                                style: "{c_style}",
+                                                disabled: !ch.unlocked,
+                                                onclick: move |_| {
+                                                    let g = scenario_graph.read().clone();
+                                                    scenario_sim.write().choose(&g, &ch.choice_id);
+                                                },
+                                                if ch.unlocked { "{ch.label}" } else { "[Locked] {ch.label}" }
+                                            }
+                                        }
+                                    }
+                                }
+                                button {
+                                    style: "{soft_btn_style}",
+                                    onclick: move |_| {
+                                        let g = scenario_graph.read().clone();
+                                        scenario_sim.set(ScenarioSimulator::start(&g));
+                                    },
+                                    "Reset Dry-Run"
+                                }
+                            }
+
+                            if !compiled_preview.read().is_empty() {
+                                div {
+                                    style: "width: 336px; padding: 8px; border-radius: 8px; background-color: {pal.input_bg}; border: 1px solid {pal.border}; color: {pal.text}; font-size: 11px;",
+                                    "{compiled_preview}"
+                                }
+                            }
+                        }
+
+                        if drawer() == ActiveDrawer::Personalisation {
+                            div {
+                                style: "{card_style}",
+                                span { style: "color: #0284c7; font-size: 11px;", "PERSONALISATION (.QAP MODULE)" }
+                                p { style: "margin: 0px; color: {pal.text}; font-size: 13px;", "{p_card.title}" }
+                                p { style: "margin: 0px; color: {pal.text_muted}; font-size: 12px;", "{p_card.summary}" }
+                                button {
+                                    style: "width: 310px; height: 32px; border-radius: 8px; background-color: #0284c7; border: 0px solid transparent; color: #ffffff; font-size: 12px;",
+                                    onclick: move |_| {
+                                        let cur = personalisation.read().epistemic_3d_lens_enabled;
+                                        personalisation.write().epistemic_3d_lens_enabled = !cur;
+                                    },
+                                    "Toggle 3D Epistemic Lens"
+                                }
+                                button {
+                                    style: "{soft_btn_style}",
+                                    onclick: move |_| {
+                                        if let Some(snap) = tabs.read().active_snapshot() {
+                                            personalisation.write().add_bookmark(SemanticBookmark {
+                                                uri: snap.uri,
+                                                title: snap.title,
+                                                kind: snap.kind,
+                                                tags: vec!["starred".to_string()],
+                                                semantic_entity_id: status_3d.selected_semantic_id,
+                                            });
+                                        }
+                                    },
+                                    "+ Bookmark Current Tab (.q42)"
+                                }
+                                for bm in personalisation.read().bookmarks.clone() {
+                                    {
+                                        let btn_s = soft_btn_style.clone();
+                                        rsx! {
+                                            button {
+                                                style: "{btn_s}",
+                                                onclick: move |_| {
+                                                    if let Ok(snap) = tabs.write().navigate_active(&bm.uri) {
+                                                        omnibox_text.set(snap.uri);
+                                                    }
+                                                },
+                                                "{bm.title}"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if drawer() == ActiveDrawer::SocialWeb {
+                            div {
+                                style: "{card_style}",
+                                span { style: "color: #7c3aed; font-size: 11px;", "SOCIAL-WEB & SOLID POD (.QAP MODULE)" }
+                                p { style: "margin: 0px; color: {pal.text}; font-size: 13px;", "{s_card.title}" }
+                                p { style: "margin: 0px; color: {pal.text_muted}; font-size: 12px;", "{s_card.summary}" }
+                                button {
+                                    style: "width: 310px; height: 32px; border-radius: 8px; background-color: #7c3aed; border: 0px solid transparent; color: #ffffff; font-size: 12px;",
+                                    onclick: move |_| {
+                                        if let Some(snap) = tabs.read().active_snapshot() {
+                                            social_web.write().add_annotation(SemanticAnnotation {
+                                                target_uri: snap.uri,
+                                                target_kind: snap.kind,
+                                                semantic_entity_id: status_3d.selected_semantic_id,
+                                                note: "Saved from dual-stack browser".to_string(),
+                                                scope: RelationshipScope::PrivateSanctuary,
+                                            });
+                                        }
+                                    },
+                                    "+ Annotate Current Page / 3D Entity"
+                                }
+                                if let Some(job) = last_publish_job.read().as_ref() {
+                                    p {
+                                        style: "margin: 0px; color: #059669; font-size: 11px;",
+                                        "Queued Publish: {job.job_id} ({job.stage:?})"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // =================================================================
+            // ROW 4: SLIM STATUS FOOTER (28px)
+            // =================================================================
+            footer {
+                style: "{footer_style}",
+                span { "Webizen Browser · {total_w}x{total_h} · Etalon GPU · Chora · QualiaDB" }
+                div {
+                    style: "display: flex; flex-direction: row; align-items: center; gap: 8px;",
+                    span {
+                        if status_3d.stream_total > 0 {
+                            "Streamed {status_3d.streamed_assets}/{status_3d.stream_total} .10d ({status_3d.rendered_triangles} tris) · {active_ext_count} .qap"
+                        } else {
+                            "HOLO v{status_3d.holo_version} · {status_3d.loaded_mesh_count} .10d ({status_3d.rendered_triangles} tris) · {active_ext_count} .qap"
+                        }
+                    }
+                    div {
+                        style: "display: flex; align-items: center; justify-content: center; width: 22px; height: 20px; border-radius: 4px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: {pal.text_muted}; font-size: 11px;",
+                        onmousedown: move |_| {
+                            let _ = win_for_resize.drag_resize_window(ResizeDirection::SouthEast);
+                        },
+                        "//"
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn dispatch_tab_navigation(
+    snap: &browser_core::TabSnapshot,
+    chora_2d: &Chora2dViewportHandle,
+    webizen_3d: &Webizen3dViewportHandle,
+) {
+    match snap.kind {
+        TabKind::Web2D => {
+            chora_2d.send(Chora2dCommand::NavigateUrl {
+                url: snap.uri.clone(),
+                enable_js: true,
+            });
+        }
+        TabKind::World3D | TabKind::HybridSpatialWeb => {
+            webizen_3d.send(Webizen3dCommand::LoadWorldUri(snap.uri.clone()));
+        }
+    }
+}
+
+fn pill_btn_style(width: usize, active: bool, active_bg: &str, pal: ChromePalette) -> String {
+    if active {
+        format!(
+            "display: flex; align-items: center; justify-content: center; width: {width}px; height: 30px; border-radius: 8px; background-color: {active_bg}; border: 0px solid transparent; color: #ffffff; font-size: 12px;"
+        )
+    } else {
+        format!(
+            "display: flex; align-items: center; justify-content: center; width: {width}px; height: 30px; border-radius: 8px; background-color: {}; border: 1px solid {}; color: {}; font-size: 12px;",
+            pal.btn_bg, pal.border, pal.text
+        )
+    }
+}
+
+fn short_title(raw: &str) -> String {
+    let trimmed = raw
+        .trim_start_matches("3D · ")
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches("qualia://")
+        .trim_end_matches('/');
+    if trimmed.len() > 14 {
+        format!("{}...", &trimmed[..11])
+    } else {
+        trimmed.to_string()
+    }
+}

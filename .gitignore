@@ -1,0 +1,14 @@
+/target
+/Cargo.lock
+/dist
+/.qualia-cache
+/saved-places
+*.exe
+*.dll
+*.pdb
+*.rgba
+*.png
+*.pdf
+*.redb
+*.q42
+*.tmp
