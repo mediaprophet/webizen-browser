@@ -418,6 +418,7 @@ pub fn WebizenBrowserApp() -> Element {
     let webizen_for_reset = webizen_3d_handle.clone();
     let webizen_for_place = webizen_3d_handle.clone();
     let webizen_for_add = webizen_3d_handle.clone();
+    let webizen_for_synth = webizen_3d_handle.clone();
     let webizen_for_inst = webizen_3d_handle.clone();
 
     let discovered_matches: Vec<_> = asset_catalog
@@ -1223,23 +1224,50 @@ pub fn WebizenBrowserApp() -> Element {
                                         style: "width: 152px; height: 28px; border-radius: 8px; background-color: #059669; border: 0px solid transparent; color: #ffffff; font-size: 11px;",
                                         onclick: move |_| {
                                             let slug = synth_slug_input.read().clone();
-                                            let code = synth_output_preview.read().clone();
-                                            if code.trim().is_empty() {
-                                                synth_status_msg.set("Generate .vibe or LLM code first.".to_string());
-                                            } else {
-                                                let place_slug = place_project.read().place.slug.clone();
-                                                let out_dir = PathBuf::from(r"C:\github\webizen-browser\saved-places")
-                                                    .join(&place_slug)
-                                                    .join("assets");
-                                                let _ = std::fs::create_dir_all(&out_dir);
-                                                let file_path = out_dir.join(format!("{slug}.vibe"));
-                                                match std::fs::write(&file_path, &code) {
-                                                    Ok(_) => synth_status_msg.set(format!("Saved asset -> {}", file_path.display())),
-                                                    Err(e) => synth_status_msg.set(format!("Write error: {e}")),
+                                            let prompt = synth_prompt_input.read().clone();
+                                            let task = match synth_session.write().draft_asset_task(
+                                                SynthActionKind::CreateNewAsset,
+                                                &slug,
+                                                "poiesis",
+                                                &prompt,
+                                            ) {
+                                                Ok(t) => t.clone(),
+                                                Err(e) => {
+                                                    synth_status_msg.set(format!("Draft error: {e}"));
+                                                    return;
                                                 }
+                                            };
+                                            let place_slug = place_project.read().place.slug.clone();
+                                            let place_dir = std::env::current_dir()
+                                                .unwrap_or_else(|_| PathBuf::from("."))
+                                                .join("saved-places")
+                                                .join(&place_slug);
+                                            match synth_session.read().produce_asset_10d(&task, &place_dir) {
+                                                Ok(bundle) => {
+                                                    let placed_id = format!("synth-{}", task.target_slug);
+                                                    webizen_for_synth.send(Webizen3dCommand::Load10dAssetInstance {
+                                                        id: placed_id,
+                                                        path: bundle.asset_10d_path.clone(),
+                                                        position: [0.0, 0.0, -2.5],
+                                                        scale: 1.25,
+                                                        tint: [0.68, 0.62, 0.52],
+                                                    });
+                                                    let mode = if bundle.used_synth_cli { "synth-mcp CLI" } else { "built-in Holographic 10D v2 seal" };
+                                                    synth_status_msg.set(format!(
+                                                        "Compiled ({mode}) & hot-loaded {}",
+                                                        bundle.asset_10d_path.display()
+                                                    ));
+                                                    synth_output_preview.set(format!(
+                                                        "vibe: {}\n10d:  {}\nq42:  {}",
+                                                        bundle.vibe_path.display(),
+                                                        bundle.asset_10d_path.display(),
+                                                        bundle.q42_manifest_path.display(),
+                                                    ));
+                                                }
+                                                Err(e) => synth_status_msg.set(format!("Produce .10d error: {e}")),
                                             }
                                         },
-                                        "Save to Active Place"
+                                        "Produce & Hot-Load .10d"
                                     }
                                 }
                                 p { style: "margin: 0px; color: {pal.text_muted}; font-size: 11px;", "{synth_status_msg}" }
