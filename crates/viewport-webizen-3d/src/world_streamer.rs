@@ -3,19 +3,23 @@
 
 #![forbid(unsafe_code)]
 
-//! Live `webizen.native-world/v1` world manifest & `.10d` asset streamer with
+//! Live `webizen.native-world/v1` world manifest & `.10d`/`.hmc` asset streamer with
 //! local Qualia content-addressed cache (`.qualia-cache/<sha256>.10d`) and
-//! sibling-repo fast path (`C:\github\eco-intent`, `C:\github\poiesis`).
+//! sibling-repo fast path.
+//!
+//! Preserves 100% of triangles (zero strided decimation), full `MAT4`/`UV01` materials
+//! and embedded/companion textures, and 100% of manifest placements (no `<= 28` cap —
+//! rendered via GPU instancing in `PortalGpu`).
 
 use std::fs;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
 use serde::Deserialize;
 
-use crate::mesh_10d::{DecodedMesh10d, decode_10d_mesh_world_space};
+use crate::mesh_10d::{DecodedMesh10d, decode_10d_mesh_world_space, discover_companion_textures};
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct NativeWorldManifest {
@@ -54,7 +58,8 @@ fn default_scale() -> [f32; 3] {
     [1.0, 1.0, 1.0]
 }
 
-/// One streamed `.10d` asset ready to be uploaded to Etalon GPU.
+/// One streamed `.10d`/`.hmc` asset ready for GPU instanced upload to `PortalGpu`.
+#[derive(Clone, Debug)]
 pub struct StreamedWorldAsset {
     pub id: String,
     pub mesh: DecodedMesh10d,
@@ -64,7 +69,42 @@ pub struct StreamedWorldAsset {
     pub source_label: String,
 }
 
-/// Spawns a non-blocking background streamer for a `webizen.native-world/v1` site (such as `https://webizen.au`).
+/// Losslessly decodes one manifest asset entry, sorting its placements nearest-first
+/// to `focus` WITHOUT truncating or capping placement count.
+pub fn decode_manifest_asset_entry(
+    entry: NativeWorldAssetEntry,
+    bytes: &[u8],
+    companion_dir: Option<&Path>,
+    focus: [f32; 3],
+    streamed_index: usize,
+    total_manifest_assets: usize,
+    source_label: String,
+) -> Result<StreamedWorldAsset, String> {
+    let tint = natural_tint_for_asset(&entry.id, entry.colour);
+    let mut mesh = decode_10d_mesh_world_space(bytes, tint)?;
+    if let Some(dir) = companion_dir {
+        discover_companion_textures(dir, &mesh.materials, &mut mesh.texture_blobs);
+    }
+
+    let mut placements = entry.placements;
+    placements.sort_by(|a, b| {
+        let da = dist_sq(a.translation, focus);
+        let db = dist_sq(b.translation, focus);
+        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    Ok(StreamedWorldAsset {
+        id: entry.id,
+        mesh,
+        placements,
+        streamed_index,
+        total_manifest_assets,
+        source_label,
+    })
+}
+
+/// Spawns a non-blocking background streamer for a `webizen.native-world/v1` site
+/// (such as `https://webizen.au`).
 pub fn spawn_webizen_world_stream(base_url: String) -> Receiver<StreamedWorldAsset> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -82,43 +122,28 @@ pub fn spawn_webizen_world_stream(base_url: String) -> Receiver<StreamedWorldAss
         let total = manifest.assets.len();
         let mut streamed_index = 0usize;
 
-        // Focus around Cotter Community Grounds ([318, 76.7, 38]) so nearby assets load first & look rich
+        // Focus around Cotter Community Grounds ([318, 76.7, 38]) so nearby assets order first
         let focus = [318.0f32, 76.7, 38.0];
 
         for entry in manifest.assets {
-            let Some((bytes, source_label)) = load_or_stream_10d(&origin, &entry, &cache_dir) else {
+            let Some((bytes, source_label, companion_dir)) =
+                load_or_stream_asset(&origin, &entry, &cache_dir)
+            else {
                 continue;
             };
 
-            let is_gis_base = entry.placements.is_empty();
-            let max_tris = if is_gis_base { 300_000 } else { 4_000 };
-            let tint = natural_tint_for_asset(&entry.id, entry.colour);
-
-            if let Ok(mesh) = decode_10d_mesh_world_space(&bytes, tint, max_tris) {
-                streamed_index += 1;
-
-                // Keep placements closest to Cotter Community Grounds (bounded so GPU stays 60fps smooth)
-                let mut placements = entry.placements;
-                if placements.len() > 28 {
-                    placements.sort_by(|a, b| {
-                        let da = dist_sq(a.translation, focus);
-                        let db = dist_sq(b.translation, focus);
-                        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                    placements.truncate(28);
-                }
-
-                if tx
-                    .send(StreamedWorldAsset {
-                        id: entry.id,
-                        mesh,
-                        placements,
-                        streamed_index,
-                        total_manifest_assets: total,
-                        source_label,
-                    })
-                    .is_err()
-                {
+            let next_index = streamed_index + 1;
+            if let Ok(asset) = decode_manifest_asset_entry(
+                entry,
+                &bytes,
+                companion_dir.as_deref(),
+                focus,
+                next_index,
+                total,
+                source_label,
+            ) {
+                streamed_index = next_index;
+                if tx.send(asset).is_err() {
                     break;
                 }
             }
@@ -136,10 +161,10 @@ fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 fn normalize_origin(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
-    if let Ok(u) = url::Url::parse(trimmed) {
-        if let Some(host) = u.host_str() {
-            return format!("{}://{}", u.scheme(), host);
-        }
+    if let Ok(u) = url::Url::parse(trimmed)
+        && let Some(host) = u.host_str()
+    {
+        return format!("{}://{}", u.scheme(), host);
     }
     "https://webizen.au".to_string()
 }
@@ -148,12 +173,15 @@ fn workspace_sibling_root() -> PathBuf {
     std::env::current_dir()
         .ok()
         .and_then(|d| d.parent().map(|p| p.to_path_buf()))
-        .filter(|p| p.join("webizen-website").exists() || p.join("eco-intent").exists())
-        .unwrap_or_else(|| PathBuf::from(r"C:\github"))
+        .filter(|p| {
+            p.join("webizen-website").exists()
+                || p.join("eco-intent").exists()
+                || p.join("intenteco").exists()
+        })
+        .unwrap_or_else(|| PathBuf::from(".."))
 }
 
 fn fetch_manifest(origin: &str) -> Result<NativeWorldManifest, String> {
-    // Prefer local sibling webizen-website manifest if present (instant zero-latency), else live HTTPS!
     let sibling_root = workspace_sibling_root();
     let local_candidates = [
         sibling_root.join("webizen-website/site/data/ewm/gis/cotter-scene.json"),
@@ -172,7 +200,10 @@ fn fetch_manifest(origin: &str) -> Result<NativeWorldManifest, String> {
 
     let url = format!("{origin}/data/ewm/gis/cotter-scene.json");
     let mut resp = ureq::get(&url)
-        .header("User-Agent", "WebizenDualStackBrowser/0.2 (QualiaDB; Etalon)")
+        .header(
+            "User-Agent",
+            "WebizenDualStackBrowser/0.2 (QualiaDB; Etalon)",
+        )
         .call()
         .map_err(|e| format!("manifest fetch error: {e}"))?;
     let text = resp
@@ -182,27 +213,34 @@ fn fetch_manifest(origin: &str) -> Result<NativeWorldManifest, String> {
     serde_json::from_str(&text).map_err(|e| format!("manifest parse error: {e}"))
 }
 
-fn load_or_stream_10d(
+fn load_or_stream_asset(
     origin: &str,
     entry: &NativeWorldAssetEntry,
-    cache_dir: &PathBuf,
-) -> Option<(Vec<u8>, String)> {
+    cache_dir: &Path,
+) -> Option<(Vec<u8>, String, Option<PathBuf>)> {
+    let ext = if entry.url.to_ascii_lowercase().ends_with(".hmc") {
+        "hmc"
+    } else {
+        "10d"
+    };
+
     // 1. Local Qualia content-addressed cache
     if !entry.sha256.is_empty() {
-        let cached = cache_dir.join(format!("{}.10d", entry.sha256));
+        let cached = cache_dir.join(format!("{}.{ext}", entry.sha256));
         if cached.exists()
             && let Ok(bytes) = fs::read(&cached)
         {
-            return Some((bytes, "qualia-cache".to_string()));
+            return Some((bytes, "qualia-cache".to_string(), None));
         }
     }
 
-    // 2. Local sibling repo fast path (/intenteco/... -> ../eco-intent/..., /poiesis/... -> ../poiesis/...)
+    // 2. Local sibling repo fast path (also returns parent dir for companion textures)
     if let Some(local_path) = resolve_local_sibling_path(&entry.url)
         && local_path.exists()
         && let Ok(bytes) = fs::read(&local_path)
     {
-        return Some((bytes, "local-repo".to_string()));
+        let dir = local_path.parent().map(|p| p.to_path_buf());
+        return Some((bytes, "local-repo".to_string(), dir));
     }
 
     // 3. Live HTTPS stream from webizen.au (and persist to local Qualia cache)
@@ -212,18 +250,26 @@ fn load_or_stream_10d(
         format!("{origin}{}", entry.url)
     };
     if let Ok(mut resp) = ureq::get(&full_url)
-        .header("User-Agent", "WebizenDualStackBrowser/0.2 (QualiaDB; Etalon)")
+        .header(
+            "User-Agent",
+            "WebizenDualStackBrowser/0.2 (QualiaDB; Etalon)",
+        )
         .call()
     {
         let mut buf = Vec::new();
-        if resp.body_mut().as_reader().take(24 * 1024 * 1024).read_to_end(&mut buf).is_ok()
+        if resp
+            .body_mut()
+            .as_reader()
+            .take(64 * 1024 * 1024)
+            .read_to_end(&mut buf)
+            .is_ok()
             && buf.len() >= 64
         {
             if !entry.sha256.is_empty() {
-                let cached = cache_dir.join(format!("{}.10d", entry.sha256));
+                let cached = cache_dir.join(format!("{}.{ext}", entry.sha256));
                 let _ = fs::write(&cached, &buf);
             }
-            return Some((buf, "https-stream".to_string()));
+            return Some((buf, "https-stream".to_string(), None));
         }
     }
 
@@ -233,7 +279,11 @@ fn load_or_stream_10d(
 fn resolve_local_sibling_path(rel_url: &str) -> Option<PathBuf> {
     let root = workspace_sibling_root();
     if let Some(rest) = rel_url.strip_prefix("/intenteco/") {
-        return Some(root.join("eco-intent").join(rest));
+        let a = root.join("eco-intent").join(rest);
+        if a.exists() {
+            return Some(a);
+        }
+        return Some(root.join("intenteco").join(rest));
     }
     if let Some(rest) = rel_url.strip_prefix("/poiesis/") {
         return Some(root.join("poiesis").join(rest));
@@ -258,13 +308,18 @@ fn natural_tint_for_asset(id: &str, manifest_col: Option<[f32; 4]>) -> [f32; 3] 
     if low.contains("eucalyptus") || low.contains("themeda") || low.contains("lomandra") {
         return [0.28, 0.58, 0.32];
     }
-    if low.contains("solar") || low.contains("workshop") || low.contains("mast") || low.contains("campervan") || low.contains("rover") {
+    if low.contains("solar")
+        || low.contains("workshop")
+        || low.contains("mast")
+        || low.contains("campervan")
+        || low.contains("rover")
+    {
         return [0.76, 0.80, 0.86];
     }
-    if let Some(c) = manifest_col {
-        if c[0] < 0.99 || c[1] < 0.99 || c[2] < 0.99 {
-            return [c[0], c[1], c[2]];
-        }
+    if let Some(c) = manifest_col
+        && (c[0] < 0.99 || c[1] < 0.99 || c[2] < 0.99)
+    {
+        return [c[0], c[1], c[2]];
     }
     [0.72, 0.64, 0.50]
 }

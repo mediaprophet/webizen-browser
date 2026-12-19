@@ -18,9 +18,15 @@ etalon.workspace = true
 etalon-render.workspace = true
 kurbo.workspace = true
 peniko.workspace = true
+qualia-core-db.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 ureq = "3"
 url.workspace = true
 vibe.workspace = true
 webizen-runtime.workspace = true
+
+[dev-dependencies]
+png = "0.17"
+tempfile = "3"
