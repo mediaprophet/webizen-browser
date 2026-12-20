@@ -264,6 +264,14 @@ impl ExtensionHostRegistry {
             .get_mut(module_id)
             .ok_or_else(|| ExtHostError::NotStaged(module_id.to_string()))?;
 
+        let prev_ref = rec
+            .previous_version
+            .as_ref()
+            .ok_or_else(|| ExtHostError::NoRollbackTarget(module_id.to_string()))?;
+        if !prev_ref.qecp_verified {
+            return Err(ExtHostError::UnverifiedSignature(module_id.to_string()));
+        }
+
         let prev = rec
             .previous_version
             .take()
@@ -513,5 +521,26 @@ mod tests {
         let restored = reg.rollback_module(&staged_v2.module_id).expect("rollback");
         assert_eq!(restored, "1.0.0");
         assert_eq!(reg.active_modules()[0].manifest.version, "1.0.0");
+    }
+
+    #[test]
+    fn rollback_rejects_unverified_previous_version_without_activating() {
+        let mut reg = ExtensionHostRegistry::new();
+        reg.stage_module(sample_manifest("0.1.0", false))
+            .expect("stage unverified v0.1.0");
+        reg.stage_module(sample_manifest("0.2.0", true))
+            .expect("stage verified v0.2.0");
+
+        let err = reg.rollback_module("org.webizen.personalisation.starter");
+        assert!(matches!(err, Err(ExtHostError::UnverifiedSignature(_))));
+        assert!(
+            reg.active_modules().is_empty(),
+            "unverified previous_version must never transition to Active"
+        );
+        let rec = reg
+            .get_record("org.webizen.personalisation.starter")
+            .expect("record preserved");
+        assert_eq!(rec.manifest.version, "0.2.0");
+        assert_eq!(rec.state, ModuleLifecycleState::Quarantined);
     }
 }
