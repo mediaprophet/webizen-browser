@@ -105,6 +105,8 @@ pub enum Webizen3dCommand {
         axis: GizmoAxis,
         delta: f32,
     },
+    ApplyLookDevLive(Box<crate::lookdev_live::LookDevLiveInput>),
+    SwitchPresentationLens(crate::lookdev_live::ViewportPresentationLens),
     ResetCamera,
 }
 
@@ -136,6 +138,14 @@ pub struct Webizen3dStatus {
     pub sim_tick: u64,
     pub vibe_eval_summary: Option<String>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub lookdev_applied_revision: u64,
+    #[serde(default)]
+    pub active_lens_label: String,
+    #[serde(default)]
+    pub active_hardware_tier: String,
+    #[serde(default)]
+    pub seam_safe_multi_display: bool,
 }
 
 #[derive(Clone, Default)]
@@ -230,7 +240,7 @@ pub fn build_default_chora_universe_scene() -> RenderScene {
     };
     for &(_, x, y, z, _, _) in &nodes[1..] {
         scene.edges.push(SceneEdge {
-            from: origin.clone(),
+            from: origin,
             to: ScenePoint { x, y, z },
             color: "#334155".to_string(),
             width: 1.5,
@@ -331,7 +341,7 @@ pub fn build_webizen_au_living_world_scene() -> RenderScene {
     };
     for &(_, x, y, z, _, _) in &nodes[1..] {
         scene.edges.push(SceneEdge {
-            from: origin.clone(),
+            from: origin,
             to: ScenePoint { x, y, z },
             color: "#dfc077".to_string(),
             width: 1.6,

@@ -240,7 +240,9 @@ impl PortalSceneBatch {
 
     pub fn total_instanced_triangles(&self) -> usize {
         self.group_descriptors
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|g| (g[1] as usize / 3) * (g[3] as usize))
             .sum()
     }
@@ -410,7 +412,7 @@ impl PortalSceneBatch {
 
 fn compute_smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
     let mut accum = vec![[0.0f32; 3]; positions.len()];
-    for tri in indices.chunks_exact(3) {
+    for tri in indices.as_chunks::<3>().0 {
         let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
         let (Some(&a), Some(&b), Some(&c)) =
             (positions.get(i0), positions.get(i1), positions.get(i2))

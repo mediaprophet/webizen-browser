@@ -94,7 +94,7 @@ pub fn make_terracotta_checker_png(size: u32) -> (Vec<u8>, [u8; 32], String) {
     let tile = (size / 8).max(1);
     for y in 0..size {
         for x in 0..size {
-            let is_alt = ((x / tile) + (y / tile)) % 2 == 0;
+            let is_alt = ((x / tile) + (y / tile)).is_multiple_of(2);
             let [r, g, b] = if is_alt {
                 [198, 92, 54]
             } else {
@@ -163,10 +163,7 @@ pub fn build_textured_subdivided_10d(
     }
 
     let expected_triangles = indices.len() / 3;
-    let triangles: Vec<[u32; 3]> = indices
-        .chunks_exact(3)
-        .map(|tri| [tri[0], tri[1], tri[2]])
-        .collect();
+    let triangles: Vec<[u32; 3]> = indices.as_chunks::<3>().0.to_vec();
     let mesh = Mesh {
         positions,
         triangles,
@@ -350,7 +347,7 @@ pub fn image_rgb_std_dev(rgba: &[u8]) -> f64 {
     }
     let mut sum = 0.0f64;
     let mut sum_sq = 0.0f64;
-    for chunk in rgba.chunks_exact(4) {
+    for chunk in rgba.as_chunks::<4>().0 {
         let luma = 0.2126 * f64::from(chunk[0])
             + 0.7152 * f64::from(chunk[1])
             + 0.0722 * f64::from(chunk[2]);

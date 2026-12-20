@@ -63,6 +63,22 @@ impl PortalBridge {
             .set_camera_target(yaw, pitch, distance, target[0], target[1], target[2]);
     }
 
+    /// Applies validated live Look-Dev lighting and hardware-tier budgets in-memory (zero rebuild).
+    pub fn apply_lookdev_live(&mut self, live: &crate::lookdev_live::LookDevLiveState) {
+        let (sun_dir, sun_intensity, ambient_intensity) = live.lighting_for_portal();
+        let budget = live.tier_budget();
+        self.portal.set_lighting(
+            sun_dir[0],
+            sun_dir[1],
+            sun_dir[2],
+            sun_intensity,
+            ambient_intensity,
+        );
+        self.portal.set_shadows_enabled(budget.shadows_enabled);
+        self.portal.set_screen_space_ao_enabled(budget.ssao_enabled);
+        self.portal.set_water_quality(budget.water_quality);
+    }
+
     /// Uploads the unified multi-material, GPU-instanced scene + resident textures + water to `PortalGpu`.
     /// Under `ETALON_STRICT_NO_FALLBACK=1`, any missing or un-decodable texture hard-fails.
     pub fn upload_batch(&mut self, batch: &PortalSceneBatch) -> Result<usize, String> {

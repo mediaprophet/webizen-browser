@@ -4,12 +4,20 @@
 #![forbid(unsafe_code)]
 
 //! Local-first Social-Web Host keeping Who-Plane (`NaturalAgent` / `did:qi`) distinct from
-//! public Handle-Plane (`WebID` / Solid Pod URLs), wiring `HostPluggedSolidVault` and
-//! relationship-scoped annotations for both 2D web pages and 3D `qualia://` entities.
+//! public Handle-Plane (`WebID` / Solid Pod URLs), wiring `HostPluggedSolidVault`,
+//! `Source Whisper` (`oa:Annotation -> did:q42`), `PC-PAYDOWN-1.0` ODRL attribution,
+//! and relationship-scoped annotations for traditional-web and native Spatial Lens entities.
+
+pub mod source_whisper;
+
+pub use source_whisper::{
+    NaturalAgentRailDiagnostics, PC_PAYDOWN_ODRL_ID, SocialRailError, SourceWhisperRecord,
+    evaluate_natural_agent_rail_diagnostics, scan_social_vocabulary_violations,
+};
 
 use std::collections::BTreeSet;
 
-use browser_core::TabKind;
+use browser_core::{SourceWhisperState, TabKind};
 use browser_ext_abi::{
     BROWSER_EXT_ABI_VERSION, CapabilityScope, ExtensionDomain, ExtensionModuleManifest,
     ExtensionSlotCard, UiSlot,
@@ -48,6 +56,10 @@ pub struct SemanticAnnotation {
 pub struct SocialWebHost {
     pub identity: SocialIdentityProfile,
     pub annotations: Vec<SemanticAnnotation>,
+    #[serde(default)]
+    pub source_whisper: SourceWhisperState,
+    #[serde(default)]
+    pub source_whisper_records: Vec<SourceWhisperRecord>,
 }
 
 impl Default for SocialWebHost {
@@ -67,6 +79,8 @@ impl SocialWebHost {
                 qdnf_peer_ready: false,
             },
             annotations: Vec::new(),
+            source_whisper: SourceWhisperState::default(),
+            source_whisper_records: Vec::new(),
         }
     }
 
@@ -79,11 +93,45 @@ impl SocialWebHost {
         self.annotations.push(annotation);
     }
 
+    /// Validates and records a `Source Whisper` (`oa:Annotation -> did:q42`) provenance entry.
+    /// Fails closed on isolated `http(s)` (`TabKind::Web2D`) tabs, Who-Plane leaks,
+    /// prohibited vocabulary, or `PC-PAYDOWN-1.0` ODRL violations.
+    pub fn publish_source_whisper(
+        &mut self,
+        tab_kind: TabKind,
+        record: SourceWhisperRecord,
+    ) -> Result<(), SocialRailError> {
+        if tab_kind == TabKind::Web2D {
+            return Err(SocialRailError::LegacyWebSourceWhisperForbidden);
+        }
+        record.validate(&self.identity)?;
+        self.source_whisper.push_annotation(record.annotation.clone())?;
+        self.source_whisper_records.push(record);
+        Ok(())
+    }
+
+    /// Toggles opt-in `Source Whisper` presentation (`false` by default under serene hospitality).
+    pub fn toggle_source_whisper(&mut self) -> bool {
+        self.source_whisper.toggle()
+    }
+
+    /// Evaluates fail-closed `NaturalAgent` Social-Web rail diagnostics.
+    pub fn diagnostics(&self) -> NaturalAgentRailDiagnostics {
+        evaluate_natural_agent_rail_diagnostics(self)
+    }
+
     /// Ensures the Who-Plane identifier (`did:qi:...`) never leaks into Handle-Plane Solid LDP
     /// resources or public HTTP Turtle documents.
-    pub fn assert_no_who_plane_leak(&self, payload: &str) -> Result<(), String> {
-        if payload.contains(&self.identity.natural_agent_did) || payload.contains("did:qi:") {
-            return Err("Who-Plane (did:qi) identifier must never leak into Handle-Plane Solid payload".to_string());
+    pub fn assert_no_who_plane_leak(&self, document: &str) -> Result<(), String> {
+        let doc_lower = document.to_ascii_lowercase();
+        let did_lower = self.identity.natural_agent_did.to_ascii_lowercase();
+        if (!did_lower.is_empty() && doc_lower.contains(&did_lower))
+            || doc_lower.contains("did:qi:")
+        {
+            return Err(
+                "Who-Plane (did:qi) identifier must never leak into Handle-Plane Solid document"
+                    .to_string(),
+            );
         }
         Ok(())
     }
@@ -102,7 +150,13 @@ impl SocialWebHost {
             RelationshipScope::CooperativeGroup => "qualia:CooperativeGroup",
             RelationshipScope::PublicCommons => "qualia:PublicCommons",
         };
-        let escaped_note = ann.note.replace('\\', "\\\\").replace('"', "\\\"");
+        let escaped_note = ann
+            .note
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+            .replace('\t', "\\t");
         let ttl = format!(
             "@prefix oa: <http://www.w3.org/ns/oa#> .\n\
              @prefix dcterms: <http://purl.org/dc/terms/> .\n\
@@ -164,6 +218,26 @@ impl SocialWebHost {
         Ok(quins.len())
     }
 
+    /// Writes a validated `Source Whisper` (`oa:Annotation -> did:q42` + `PC-PAYDOWN-1.0`)
+    /// Turtle graph + WAC `.acl` to a local Solid LDP pod and verifies `NQuin` translation.
+    pub fn sync_source_whisper_to_local_pod(
+        &self,
+        pod: &qualia_solid_bridge::PodStore,
+        slug: &str,
+        record: &SourceWhisperRecord,
+    ) -> Result<usize, SocialRailError> {
+        let ttl = record.to_v19_turtle(self)?;
+        let res_path = format!("/source-whisper/{slug}.ttl");
+        let acl_path = format!("/source-whisper/{slug}.ttl.acl");
+        let acl = self.wac_acl_for_scope(&format!("{slug}.ttl"), record.scope);
+        pod.write_bytes(&res_path, ttl.as_bytes())
+            .map_err(|e| SocialRailError::PodSyncFailed(format!("pod write {res_path}: {e}")))?;
+        pod.write_bytes(&acl_path, acl.as_bytes())
+            .map_err(|e| SocialRailError::PodSyncFailed(format!("pod write {acl_path}: {e}")))?;
+        let quins = qualia_solid_bridge::turtle_to_quins(&ttl);
+        Ok(quins.len())
+    }
+
     /// Convenience wrapper that initializes (if needed) a local Solid LDP pod directory and
     /// syncs a relationship-scoped annotation + WAC `.acl` without leaking Who-Plane `did:qi`.
     pub fn sync_annotation_to_pod_dir(
@@ -180,11 +254,11 @@ impl SocialWebHost {
 
     /// Executes a live protected QDNF peer exchange via [`qualia_peer::PeerHost`] and marks
     /// `identity.qdnf_peer_ready = true` on verified round-trip.
-    pub fn sync_qdnf_peer_presence(&mut self, payload: &[u8]) -> Result<usize, String> {
+    pub fn sync_qdnf_peer_presence(&mut self, frame_bytes: &[u8]) -> Result<usize, String> {
         let host = qualia_peer::PeerHost::new(qualia_peer::CELL_BYTES_DEFAULT)
             .map_err(|e| format!("QDNF PeerHost init failed: {e:?}"))?;
         let exchanged = host
-            .exchange_protected(payload)
+            .exchange_protected(frame_bytes)
             .map_err(|e| format!("QDNF peer exchange failed: {e:?}"))?;
         self.identity.qdnf_peer_ready = exchanged > 0;
         Ok(exchanged)
@@ -193,11 +267,11 @@ impl SocialWebHost {
     pub fn starter_qap_manifest() -> ExtensionModuleManifest {
         ExtensionModuleManifest {
             module_id: "org.webizen.socialweb.starter".to_string(),
-            version: "0.1.0".to_string(),
+            version: "0.2.0".to_string(),
             abi_version: BROWSER_EXT_ABI_VERSION,
             domain: ExtensionDomain::SocialWeb,
-            display_name: "Social-Web & Solid Pod (.qap)".to_string(),
-            description: "Hot-updatable Solid LDP pod connector, relationship-scoped annotations, and QDNF 3D peer presence."
+            display_name: "Social-Web & Source Whisper (.qap)".to_string(),
+            description: "Hot-updatable Solid LDP pod connector, Source Whisper oa:Annotation provenance, PC-PAYDOWN-1.0 attribution, and QDNF Spatial Lens peer presence."
                 .to_string(),
             requested_capabilities: BTreeSet::from([
                 CapabilityScope::ReadSolidPod,
@@ -205,6 +279,8 @@ impl SocialWebHost {
                 CapabilityScope::QdnfPeerChannel,
                 CapabilityScope::ReadActiveTabMetadata,
                 CapabilityScope::Read3dPickSelection,
+                CapabilityScope::ReadEpistemicDiagnostics,
+                CapabilityScope::PublishSourceWhisper,
             ]),
             ui_slots: vec![UiSlot::RightRail, UiSlot::ContextMenu],
             vibe_entrypoint: "qaps/social-web-starter/vibe/main.vibe".to_string(),
@@ -218,14 +294,16 @@ impl SocialWebHost {
         } else {
             "Local Sanctuary Only"
         };
+        let whisper_status = if self.source_whisper.enabled { "ON" } else { "OFF" };
         ExtensionSlotCard {
             module_id: "org.webizen.socialweb.starter".to_string(),
             slot: UiSlot::RightRail,
             title: format!("Social-Web · {pod_status}"),
             summary: format!(
-                "{} · {} annotations · QDNF Peer: {}",
+                "{} · {} notes · {} whispers ({whisper_status}) · QDNF: {}",
                 self.identity.display_handle,
                 self.annotations.len(),
+                self.source_whisper_records.len(),
                 if self.identity.qdnf_peer_ready {
                     "ONLINE"
                 } else {
@@ -241,6 +319,7 @@ impl SocialWebHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use browser_core::{CommonsMaturityTier, PcPaydownAttribution};
 
     #[test]
     fn connects_solid_pod_and_records_relationship_scoped_annotations() {
@@ -271,7 +350,6 @@ mod tests {
         };
         host.add_annotation(ann.clone());
 
-        // Verify local Solid LDP PodStore + WAC .acl + NQuin translation
         let tmp_pod = std::env::temp_dir().join("webizen-wp7-solid-pod-test");
         let _ = std::fs::remove_dir_all(&tmp_pod);
         let pod = qualia_solid_bridge::PodStore::new(&tmp_pod);
@@ -302,13 +380,117 @@ mod tests {
         assert!(stored_acl.contains("acl:Authorization"));
         assert!(stored_acl.contains("foaf:Agent"));
 
-        // Verify live QDNF peer protected exchange via qualia-peer
         let exchanged = host
-            .sync_qdnf_peer_presence(b"webizen-3d-presence-ping")
+            .sync_qdnf_peer_presence(b"webizen-spatial-presence-ping")
             .expect("QDNF protected peer exchange");
         assert!(exchanged >= 24);
         assert!(host.identity.qdnf_peer_ready);
 
         let _ = std::fs::remove_dir_all(&tmp_pod);
+    }
+
+    #[test]
+    fn source_whisper_enforces_pc_paydown_dual_stack_and_natural_agent_diagnostics() {
+        let mut host = SocialWebHost::new();
+        host.connect_solid_pod("https://pod.civics.au/botanist/profile/card#me".to_string());
+        assert!(!host.source_whisper.enabled, "serene-hospitality-default keeps Source Whisper opt-in");
+
+        let valid_rec = SourceWhisperRecord::new(
+            "urn:oa:annotation:cotter-bend-eucalypt-01",
+            "qualia://places/cotter-bend#eucalypt-01",
+            "did:q42:zQmCotterBendEucalyptM3",
+            "https://pod.civics.au/botanist/profile/card#me",
+            "Calibrated .m64 bark and foliage provenance",
+            PcPaydownAttribution {
+                free_for_natural_persons: true,
+                discharged_to_permissive_commons: true,
+                perpetual_fees_prohibited: true,
+            },
+            CommonsMaturityTier::M3,
+            RelationshipScope::PublicCommons,
+        );
+
+        // Forbidden on isolated http(s) legacy tabs.
+        assert_eq!(
+            host.publish_source_whisper(TabKind::Web2D, valid_rec.clone()),
+            Err(SocialRailError::LegacyWebSourceWhisperForbidden)
+        );
+
+        // Succeeds on native Spatial Lens / World3D tab and emits clean v1.9 Turtle.
+        host.publish_source_whisper(TabKind::World3D, valid_rec.clone())
+            .expect("native Source Whisper must succeed");
+        let ttl = valid_rec.to_v19_turtle(&host).expect("v1.9 turtle");
+        assert!(ttl.contains("https://ns.civics.au/webizen/fiduciary#"));
+        assert!(ttl.contains("oa:Annotation, qdb:SourceWhisper"));
+        assert!(ttl.contains("did:q42:zQmCotterBendEucalyptM3"));
+        assert!(ttl.contains("PC-PAYDOWN-1.0"));
+        assert!(!ttl.contains("did:qi:"));
+        assert!(!ttl.contains("owl:sameAs"));
+        assert!(!ttl.contains("owl:Thing"));
+
+        // Sync Source Whisper to local Solid pod and verify NQuin translation.
+        let tmp_pod = std::env::temp_dir().join("webizen-wp-sota18-whisper-pod-test");
+        let _ = std::fs::remove_dir_all(&tmp_pod);
+        let pod = qualia_solid_bridge::PodStore::new(&tmp_pod);
+        pod.ensure_defaults("http://127.0.0.1:8080").unwrap();
+        let quins = host
+            .sync_source_whisper_to_local_pod(&pod, "cotter-eucalypt", &valid_rec)
+            .expect("sync source whisper to Solid pod");
+        assert!(quins > 0);
+        let _ = std::fs::remove_dir_all(&tmp_pod);
+
+        // Fail-closed on PC-PAYDOWN-1.0 violation.
+        let mut bad_odrl = valid_rec.clone();
+        bad_odrl.annotation.attribution.perpetual_fees_prohibited = false;
+        assert!(matches!(
+            host.publish_source_whisper(TabKind::World3D, bad_odrl),
+            Err(SocialRailError::Epistemic(_))
+        ));
+
+        // Fail-closed on Who-Plane did:qi leak (including uppercase DID:QI:).
+        let mut leaky = valid_rec.clone();
+        leaky.annotation.prov_attributed_to = host.identity.natural_agent_did.clone();
+        assert!(matches!(
+            host.publish_source_whisper(TabKind::World3D, leaky),
+            Err(SocialRailError::WhoPlaneLeakDetected(_))
+        ));
+        let mut leaky_upper = valid_rec.clone();
+        leaky_upper.annotation.summary = "Ref DID:QI:UppercaseLeak".to_string();
+        assert!(matches!(
+            host.publish_source_whisper(TabKind::World3D, leaky_upper),
+            Err(SocialRailError::WhoPlaneLeakDetected(_))
+        ));
+        assert!(host.assert_no_who_plane_leak("Leak DID:QI:abc").is_err());
+
+        // Fail-closed on prohibited vocabulary / owl:Thing / retired spatial labels.
+        for bad_sample in [
+            ["Natural person as ", "owl:", "Thing"].concat(),
+            ["Export ", "3D ", "Model"].concat(),
+            ["Open ", "3D ", "View"].concat(),
+            ["Legacy ", "Living ", "World"].concat(),
+            ["Legacy ", "Living ", "Form"].concat(),
+            ["Legacy ", "True", "form"].concat(),
+        ] {
+            let mut bad_vocab = valid_rec.clone();
+            bad_vocab.annotation.summary = bad_sample;
+            assert!(matches!(
+                host.publish_source_whisper(TabKind::World3D, bad_vocab),
+                Err(SocialRailError::ProhibitedVocabularyDetected { .. })
+            ));
+        }
+
+        let diag = host.diagnostics();
+        assert!(diag.is_healthy());
+        assert_eq!(diag.source_whisper_count, 1);
+        assert_eq!(diag.pc_paydown_compliant_count, 1);
+
+        // Backward-compatible deserialization of legacy SocialWebHost JSON missing new fields.
+        let mut val = serde_json::to_value(&host).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        obj.remove("source_whisper");
+        obj.remove("source_whisper_records");
+        let reloaded: SocialWebHost = serde_json::from_value(val).unwrap();
+        assert!(!reloaded.source_whisper.enabled);
+        assert!(reloaded.source_whisper_records.is_empty());
     }
 }

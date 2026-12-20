@@ -19,6 +19,10 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 pub mod icon_delegate;
+pub mod lookdev_live;
+pub mod lookdev_types;
+#[cfg(test)]
+mod lookdev_live_tests;
 pub mod mesh_10d;
 pub mod portal_bridge;
 pub mod scene_batch;
@@ -27,6 +31,13 @@ pub mod types;
 pub mod world_streamer;
 
 pub use icon_delegate::Animated3dIconDelegate;
+pub use lookdev_live::{
+    LensSwitchReceipt, LookDevApplyReceipt, LookDevLiveError, LookDevLiveInput, LookDevLiveState,
+    LookDevLiveUniforms, MICRO_LENS_MAX_SCALE_M, MICRO_LENS_MIN_SCALE_M,
+    SERENE_HOSPITALITY_DEFAULT_ID, TierEmulatorBudget, ViewportCameraLens, ViewportDisplayRig,
+    ViewportFaunaSensorium, ViewportHardwareTier, ViewportMaterialOverride,
+    ViewportPresentationLens, ViewportTonemapper, normalized_sun_direction,
+};
 use mesh_10d::{
     DecodedMesh10d, build_living_world_terrain_mesh, build_living_world_water_mesh,
     decode_10d_mesh_from_bytes, decode_10d_mesh_from_path, terrain_height_at,
@@ -96,6 +107,8 @@ pub struct Webizen3dViewportDelegate {
     instance_count: usize,
     portal_bridge: Option<PortalBridge>,
     blitter: Option<SurfaceBlitter>,
+    lookdev_live: LookDevLiveState,
+    lookdev_dirty: bool,
 }
 
 impl Webizen3dViewportDelegate {
@@ -113,6 +126,7 @@ impl Webizen3dViewportDelegate {
         } else {
             None
         };
+        let lookdev_live = LookDevLiveState::new(initial_uri.clone());
         let delegate = Self {
             handle,
             world_uri: initial_uri,
@@ -149,9 +163,42 @@ impl Webizen3dViewportDelegate {
             instance_count: 0,
             portal_bridge: None,
             blitter: None,
+            lookdev_live,
+            lookdev_dirty: true,
         };
         delegate.sync_status();
         delegate
+    }
+
+    /// Returns the live zero-rebuild Look-Dev and Multi-Lens controller state.
+    pub fn lookdev_live(&self) -> &LookDevLiveState {
+        &self.lookdev_live
+    }
+
+    /// Applies a live Look-Dev snapshot directly with zero mesh/shader rebuilds.
+    pub fn apply_lookdev_live(
+        &mut self,
+        input: &LookDevLiveInput,
+    ) -> Result<LookDevApplyReceipt, LookDevLiveError> {
+        let receipt = self.lookdev_live.apply_lookdev_live(input)?;
+        self.lookdev_dirty = true;
+        if let Some(bridge) = self.portal_bridge.as_mut() {
+            bridge.apply_lookdev_live(&self.lookdev_live);
+            self.lookdev_dirty = false;
+        }
+        self.sync_status();
+        Ok(receipt)
+    }
+
+    /// Switches presentation lens (`SpatialLens` + `AssistiveMicroLens`, `PageLens`, `MapLens`)
+    /// without mutating the Master `.hmc`/`.10d` identity or triggering rebuilds.
+    pub fn switch_presentation_lens(
+        &mut self,
+        lens: ViewportPresentationLens,
+    ) -> Result<LensSwitchReceipt, LookDevLiveError> {
+        let receipt = self.lookdev_live.switch_presentation_lens(lens)?;
+        self.sync_status();
+        Ok(receipt)
     }
 
     /// Configures whether the default procedural terrain and node/gizmo overlays are included.
@@ -242,6 +289,7 @@ impl Webizen3dViewportDelegate {
         if self.portal_bridge.is_none() {
             self.portal_bridge = Some(PortalBridge::new(width, height)?);
             self.mesh_dirty = true;
+            self.lookdev_dirty = true;
         }
         let batch_opt = if self.mesh_dirty {
             Some(self.build_scene_batch())
@@ -259,6 +307,10 @@ impl Webizen3dViewportDelegate {
             self.camera_distance,
             self.camera_target,
         );
+        if self.lookdev_dirty {
+            bridge.apply_lookdev_live(&self.lookdev_live);
+            self.lookdev_dirty = false;
+        }
         if let Some(batch) = batch_opt {
             self.instance_count = batch.instances.len();
             let tris = bridge.upload_batch(&batch)?;
@@ -431,10 +483,12 @@ impl Webizen3dViewportDelegate {
                             self.mesh_dirty = true;
                         }
                     }
+                    self.lookdev_live.set_master_identity_uri(uri.clone());
                     self.world_uri = uri;
                     self.last_error = None;
                 }
                 Webizen3dCommand::Load10dBytes { uri, bytes } => {
+                    self.lookdev_live.set_master_identity_uri(uri.clone());
                     self.world_uri = uri.clone();
                     if let Ok(mesh) = decode_10d_mesh_from_bytes(&bytes, [0.36, 0.82, 0.56]) {
                         let y = terrain_height_at(0.0, 0.0);
@@ -522,6 +576,27 @@ impl Webizen3dViewportDelegate {
                 }
                 Webizen3dCommand::DragSelectedGizmo { axis, delta } => {
                     self.apply_gizmo_drag(axis, delta);
+                }
+                Webizen3dCommand::ApplyLookDevLive(input) => {
+                    match self.lookdev_live.apply_lookdev_live(&input) {
+                        Ok(_) => {
+                            self.lookdev_dirty = true;
+                            self.last_error = None;
+                        }
+                        Err(e) => {
+                            self.last_error = Some(format!("Look-Dev validation error: {e}"));
+                        }
+                    }
+                }
+                Webizen3dCommand::SwitchPresentationLens(lens) => {
+                    match self.lookdev_live.switch_presentation_lens(lens) {
+                        Ok(_) => {
+                            self.last_error = None;
+                        }
+                        Err(e) => {
+                            self.last_error = Some(format!("Presentation lens error: {e}"));
+                        }
+                    }
                 }
                 Webizen3dCommand::ResetCamera => {
                     self.camera_target = [0.0, -0.35, 0.0];
@@ -660,7 +735,11 @@ impl Webizen3dViewportDelegate {
                     bridge.fallback_counters().strided_decimations,
                 )
             } else {
-                (false, String::new(), 0)
+                (
+                    false,
+                    self.lookdev_live.last_input().tonemapper.as_label().to_string(),
+                    0,
+                )
             };
 
         let status = Webizen3dStatus {
@@ -692,6 +771,10 @@ impl Webizen3dViewportDelegate {
             sim_tick: self.sim_tick,
             vibe_eval_summary: self.vibe_eval_summary.clone(),
             last_error: self.last_error.clone(),
+            lookdev_applied_revision: self.lookdev_live.applied_revision(),
+            active_lens_label: self.lookdev_live.active_lens().label().to_string(),
+            active_hardware_tier: self.lookdev_live.last_input().hardware_tier.label().to_string(),
+            seam_safe_multi_display: self.lookdev_live.tier_budget().seam_safe_multi_display,
         };
 
         if let Ok(mut guard) = self.handle.inner.lock() {
@@ -793,7 +876,7 @@ impl EtalonSurfaceDelegate for Webizen3dViewportDelegate {
             let (x1, y1, _) = self.project_point(&edge.from, w, h);
             let (x2, y2, _) = self.project_point(&edge.to, w, h);
             scene.stroke(
-                &Stroke::new((edge.width as f64).max(1.0)),
+                &Stroke::new(edge.width.max(1.0)),
                 Affine::IDENTITY,
                 Color::from_rgba8(56, 189, 248, 120),
                 None,

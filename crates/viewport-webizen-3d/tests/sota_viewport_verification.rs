@@ -294,7 +294,7 @@ fn headless_portal_gpu_unified_render_and_aov_bundle() {
         swallowed_gpu_errors: counters.swallowed_gpu_errors,
         mesh_opaque_draws: find_draws("mesh_opaque"),
         water_draws: find_draws("water"),
-        sun_shadow_draws: find_draws("sun_shadow"),
+        sun_shadow_draws: find_draws("sun_shadow_csm4").max(find_draws("sun_shadow")),
         ao_prepass_draws: find_draws("ao_prepass"),
         ao_generate_draws: find_draws("ao_generate"),
         bloom_draws: find_draws("bloom"),

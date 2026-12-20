@@ -3,11 +3,24 @@
 
 #![forbid(unsafe_code)]
 
-//! Native Aether RSX Dual-Stack Browser Chrome + Place, Synth/LLM, and Scenario Studios.
+//! Native Aether RSX Dual-Stack Browser Chrome + Place, Synth/LLM, Look-Dev, and Scenario Studios.
 //!
 //! Uses `aether-native`'s upgraded `paint_bridge.rs` (true `border-radius` rounded rects +
 //! live `<input>` text & cursor caret rendering) with a crisp Daylight / Obsidian theme switcher,
-//! unified single-pill omnibox, native `webizen.au` 3D Living World support, and live GPU 2D/3D viewports.
+//! unified single-pill omnibox, `serene-hospitality-default` Multi-Lens switching, zero-rebuild
+//! Live Look-Dev controls, and isolated traditional-web / native Spatial Lens GPU viewports.
+
+pub mod hospitality_lookdev;
+pub mod hospitality_lookdev_bridge;
+#[cfg(test)]
+mod hospitality_lookdev_tests;
+
+pub use hospitality_lookdev::{
+    LookDevStudioDrawer, NativeHospitalityBar, build_source_whisper_token,
+    from_aether_fauna_sensorium, from_aether_hardware_tier, from_aether_lens,
+    to_aether_fauna_sensorium, to_aether_hardware_tier, to_aether_lens,
+    to_aether_live_lookdev_revision, to_aether_maturity_level, to_aether_maturity_spec,
+};
 
 use std::path::PathBuf;
 
@@ -19,7 +32,10 @@ use aether_native::winit::event::{
 use aether_native::winit::keyboard::{Key as WinitKey, NamedKey as WinitNamedKey};
 use aether_native::winit::window::ResizeDirection;
 use aether_native::{CustomWidgetAttr, EtalonSurfaceWidget, use_window, use_window_event};
-use browser_core::{SecurityBadge, TabKind, TabManager};
+use browser_core::{
+    EpistemicBadge, PresentationLens, SecurityBadge, SourceWhisperState, TabId, TabKind,
+    TabManager,
+};
 use browser_ext_abi::{ExtensionHostRegistry, QecpKeypair, build_signed_extension_qap};
 use personalisation_host::{PersonalisationHost, SemanticBookmark};
 use place_studio::{
@@ -44,6 +60,7 @@ use viewport_webizen_3d::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ActiveDrawer {
     None,
+    LookDev,
     PlaceStudio,
     SynthLlm,
     ScenarioStudio,
@@ -371,8 +388,24 @@ pub fn WebizenBrowserApp() -> Element {
     let can_go_back = active_tab.as_ref().is_some_and(|t| t.can_go_back);
     let can_go_forward = active_tab.as_ref().is_some_and(|t| t.can_go_forward);
 
+    let active_tab_id = active_tab.as_ref().map(|t| t.id).unwrap_or(TabId(1));
+    let active_tab_uri = active_tab
+        .as_ref()
+        .map(|t| t.uri.clone())
+        .unwrap_or_else(|| "https://webizen.au/".to_string());
+    let active_lens = active_tab
+        .as_ref()
+        .map(|t| t.presentation_lens)
+        .unwrap_or_default();
+    let active_lookdev = active_tab.as_ref().and_then(|t| t.lookdev_session.clone());
+    let active_badge = active_tab.as_ref().and_then(|t| t.epistemic_badge);
+    let active_whisper = active_tab
+        .as_ref()
+        .map(|t| t.source_whisper.clone())
+        .unwrap_or_else(SourceWhisperState::default);
+
     let (badge_label, badge_bg, badge_fg) = match active_tab.as_ref().map(|t| t.security_badge) {
-        Some(SecurityBadge::QualiaHumanCentric) => ("Webizen 3D", "#e0f2fe", "#0369a1"),
+        Some(SecurityBadge::QualiaHumanCentric) => ("Spatial Lens", "#e0f2fe", "#0369a1"),
         Some(SecurityBadge::TraditionalTls) => ("HTTPS", "#dcfce7", "#15803d"),
         Some(SecurityBadge::TraditionalInsecure) => ("HTTP", "#fef3c7", "#b45309"),
         Some(SecurityBadge::SolidPodAuthenticated) => ("Solid Pod", "#f3e8ff", "#7e22ce"),
@@ -500,6 +533,7 @@ pub fn WebizenBrowserApp() -> Element {
     let omnibox_input_style = format!("flex: 1; min-width: 120px; height: 28px; border-radius: 12px; background-color: {}; border: 0px solid transparent; color: {}; font-size: 13px; padding: 4px 8px;", pal.input_bg, pal.text);
 
     let btn_browse_style = pill_btn_style(54, drawer() == ActiveDrawer::None, "#0284c7", pal);
+    let btn_lookdev_style = pill_btn_style(68, drawer() == ActiveDrawer::LookDev, "#059669", pal);
     let btn_place_style = pill_btn_style(84, drawer() == ActiveDrawer::PlaceStudio, "#0369a1", pal);
     let btn_synth_style = pill_btn_style(78, drawer() == ActiveDrawer::SynthLlm, "#7c3aed", pal);
     let btn_scen_style = pill_btn_style(68, drawer() == ActiveDrawer::ScenarioStudio, "#0f766e", pal);
@@ -557,19 +591,19 @@ pub fn WebizenBrowserApp() -> Element {
     let picked_label = status_3d
         .selected_node_label
         .as_deref()
-        .unwrap_or("Drag to orbit · Scroll to zoom · Click any 3D orb");
+        .unwrap_or("Drag to orbit · Scroll to zoom · Click any spatial form");
 
     rsx! {
         div {
             style: "{root_style}",
 
             // =================================================================
-            // ROW 1: CUSTOM FRAMELESS TITLEBAR + ANIMATED 3D EMBLEM + TABS (44px)
+            // ROW 1: CUSTOM FRAMELESS TITLEBAR + HOLOGRAPHIC EMBLEM + TABS (44px)
             // =================================================================
             div {
                 style: "{strip_style}",
 
-                // Live 60fps Animated 3D Holographic Webizen Emblem
+                // Live 60fps Animated Holographic Webizen Emblem
                 div {
                     style: "width: 32px; height: 32px; border-radius: 16px; display: block;",
                     object {
@@ -610,7 +644,7 @@ pub fn WebizenBrowserApp() -> Element {
                                         dispatch_tab_navigation(&tab_click, &ch_t, &w3d_t);
                                     },
                                     {match tab.kind {
-                                        TabKind::World3D => format!("3D · {}", short_title(&tab.title)),
+                                        TabKind::World3D => format!("SPATIAL · {}", short_title(&tab.title)),
                                         TabKind::Web2D => format!("WEB · {}", short_title(&tab.title)),
                                         TabKind::HybridSpatialWeb => format!("HYB · {}", short_title(&tab.title)),
                                     }}
@@ -655,7 +689,7 @@ pub fn WebizenBrowserApp() -> Element {
                 }
 
                 button {
-                    style: "display: flex; align-items: center; justify-content: center; width: 46px; height: 30px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: #0284c7; font-size: 11px; flex-shrink: 0;",
+                    style: "display: flex; align-items: center; justify-content: center; width: 62px; height: 30px; border-radius: 8px; background-color: {pal.btn_bg}; border: 1px solid {pal.border}; color: #0284c7; font-size: 11px; flex-shrink: 0;",
                     onclick: move |_| {
                         let opened = tabs.write().open_tab("qualia://chora/universe");
                         if let Ok(id) = opened {
@@ -666,7 +700,7 @@ pub fn WebizenBrowserApp() -> Element {
                             ));
                         }
                     },
-                    "＋ 3D"
+                    "＋ Spatial"
                 }
 
                 // Draggable frameless titlebar grip
@@ -681,6 +715,17 @@ pub fn WebizenBrowserApp() -> Element {
                     style: "{btn_browse_style}",
                     onclick: move |_| drawer.set(ActiveDrawer::None),
                     "Browse"
+                }
+                button {
+                    style: "{btn_lookdev_style}",
+                    onclick: move |_| {
+                        drawer.set(if drawer() == ActiveDrawer::LookDev {
+                            ActiveDrawer::None
+                        } else {
+                            ActiveDrawer::LookDev
+                        });
+                    },
+                    "Look-Dev"
                 }
                 button {
                     style: "{btn_place_style}",
@@ -886,8 +931,8 @@ pub fn WebizenBrowserApp() -> Element {
                                     }
                                 },
                                 {match tabs.read().active_snapshot().map(|s| s.kind) {
-                                    Some(TabKind::World3D | TabKind::HybridSpatialWeb) => "3D ⇄ Web",
-                                    _ => "Web ⇄ 3D",
+                                    Some(TabKind::World3D | TabKind::HybridSpatialWeb) => "Spatial ⇄ Web",
+                                    _ => "Web ⇄ Spatial",
                                 }}
                             }
                         }
@@ -969,7 +1014,7 @@ pub fn WebizenBrowserApp() -> Element {
             }
 
             // =================================================================
-            // ROW 3: MAIN STAGE (738px) — LIVE GPU 2D OR 3D VIEWPORT + DRAWER
+            // ROW 3: MAIN STAGE — ISOLATED CHORA 2D OR SPATIAL LENS VIEWPORT + DRAWER
             // =================================================================
             div {
                 style: "{stage_style}",
@@ -1034,6 +1079,27 @@ pub fn WebizenBrowserApp() -> Element {
                             }
                         }
                     } else {
+                        NativeHospitalityBar {
+                            tab_id: active_tab_id,
+                            tab_uri: active_tab_uri.clone(),
+                            tab_kind: active_kind,
+                            active_lens: active_lens,
+                            badge: active_badge.unwrap_or_else(EpistemicBadge::default),
+                            whisper: active_whisper.clone(),
+                            tabs: tabs,
+                        }
+
+                        if matches!(active_lens, PresentationLens::PageLens | PresentationLens::MapLens) {
+                            div {
+                                style: "width: 100%; padding: 6px 14px; background-color: rgba(15, 23, 42, 0.9); border-bottom: 1px solid #22324f; color: #cbd5e1; font-size: 11px;",
+                                if active_lens == PresentationLens::PageLens {
+                                    "Page Lens active — calm structured hypermedia & .q42 document view ({active_tab_uri})"
+                                } else {
+                                    "Map Lens active — spatial cartographic projection & Characterized Place coordinates ({active_tab_uri})"
+                                }
+                            }
+                        }
+
                         div {
                             style: "{obj_box_style}",
                             object {
@@ -1176,11 +1242,15 @@ pub fn WebizenBrowserApp() -> Element {
 
                         {
                             let (drawer_title, drawer_sub) = match drawer() {
-                                ActiveDrawer::PlaceStudio => ("Place Studio", "Compose .10d assets & publish Place manifolds"),
+                                ActiveDrawer::LookDev => (
+                                    "Look-Dev & Epistemic Studio",
+                                    "Zero-rebuild lighting, H0-H6 tier emulator & M0-M3 diagnostics",
+                                ),
+                                ActiveDrawer::PlaceStudio => ("Place Studio", "Compose .10d forms & publish Characterized Places"),
                                 ActiveDrawer::SynthLlm => ("Synth & Local LLM", "Etalon .p64 inference & Holographic 10D v2 seal"),
-                                ActiveDrawer::ScenarioStudio => ("Scenario Studio", "Actors, branching LogicExpr & 3D triggers"),
+                                ActiveDrawer::ScenarioStudio => ("Scenario Studio", "Actors, branching LogicExpr & spatial triggers"),
                                 ActiveDrawer::Personalisation => ("Personalisation (.qap)", "Bookmarks, lenses & QECP extension lifecycle"),
-                                ActiveDrawer::SocialWeb => ("Social-Web (.qap)", "Solid LDP + WAC pods & QDNF peer presence"),
+                                ActiveDrawer::SocialWeb => ("Social-Web (.qap)", "Solid LDP + WAC pods, Source Whisper & QDNF peers"),
                                 ActiveDrawer::None => ("", ""),
                             };
                             rsx! {
@@ -1197,6 +1267,23 @@ pub fn WebizenBrowserApp() -> Element {
                                         "✕"
                                     }
                                 }
+                            }
+                        }
+
+                        if drawer() == ActiveDrawer::LookDev {
+                            LookDevStudioDrawer {
+                                tab_id: active_tab_id,
+                                tab_kind: active_kind,
+                                active_lens: active_lens,
+                                lookdev: active_lookdev.clone(),
+                                badge: active_badge,
+                                tabs: tabs,
+                                card_style: card_style.clone(),
+                                soft_btn_style: soft_btn_style.clone(),
+                                text_color: pal.text.to_string(),
+                                muted_color: pal.text_muted.to_string(),
+                                input_bg: pal.input_bg.to_string(),
+                                border_color: pal.border.to_string(),
                             }
                         }
 
@@ -1278,7 +1365,7 @@ pub fn WebizenBrowserApp() -> Element {
                                                             });
                                                         }
                                                     }
-                                                    place_status_msg.set(format!("Added [{}] {} into 3D Place", asset.repo_name, asset.display_name));
+                                                    place_status_msg.set(format!("Added [{}] {} into Characterized Place", asset.repo_name, asset.display_name));
                                                 },
                                                 "+ [{asset.repo_name}] {asset.display_name}"
                                             }
@@ -1581,7 +1668,7 @@ pub fn WebizenBrowserApp() -> Element {
                                             });
                                         }
                                     },
-                                    "+ Upsert Actor (Bind Selected 3D Entity)"
+                                    "+ Upsert Actor (Bind Selected Spatial Form)"
                                 }
 
                                 // Dialogue Node + LogicExpr Conditional Choice Builder
@@ -1688,12 +1775,12 @@ pub fn WebizenBrowserApp() -> Element {
                                                 effects: vec![],
                                             });
                                         },
-                                        "+ Bind 3D Trigger"
+                                        "+ Bind Spatial Trigger"
                                     }
                                     button {
                                         style: "width: 152px; height: 28px; border-radius: 8px; background-color: #0284c7; border: 0px solid transparent; color: #ffffff; font-size: 11px;",
                                         onclick: move |_| scenario_play_overlay_open.toggle(),
-                                        if scenario_play_overlay_open() { "Hide 3D Overlay" } else { "▶ Play in 3D" }
+                                        if scenario_play_overlay_open() { "Hide Spatial Overlay" } else { "▶ Play in Spatial Lens" }
                                     }
                                 }
                                 div {
@@ -1809,7 +1896,7 @@ pub fn WebizenBrowserApp() -> Element {
                                         let cur = personalisation.read().epistemic_3d_lens_enabled;
                                         personalisation.write().epistemic_3d_lens_enabled = !cur;
                                     },
-                                    "Toggle 3D Epistemic Lens"
+                                    "Toggle Spatial Epistemic Lens"
                                 }
                                 button {
                                     style: "{soft_btn_style}",
@@ -1878,7 +1965,7 @@ pub fn WebizenBrowserApp() -> Element {
                                                         Ok(bytes) => {
                                                             let stage_res = ext_registry
                                                                 .write()
-                                                                .stage_signed_qap_bytes(&bytes, Some(&pub_key));
+                                                                .stage_signed_qap_bytes(&bytes, Some(pub_key));
                                                             match stage_res {
                                                                 Ok(staged) => {
                                                                     match ext_registry.write().activate_module(&staged.module_id, caps) {
@@ -1998,6 +2085,16 @@ pub fn WebizenBrowserApp() -> Element {
                                         "Queued Publish: {job.job_id} ({job.stage:?})"
                                     }
                                 }
+                                {
+                                    let diag = social_web.read().diagnostics();
+                                    let rail_state = if diag.is_healthy() { "HEALTHY" } else { "CHECK WARNINGS" };
+                                    rsx! {
+                                        p {
+                                            style: "margin: 0px; color: {pal.text_muted}; font-size: 10px;",
+                                            "NaturalAgent Rail: {rail_state} · Source Whispers: {diag.source_whisper_count} (PC-PAYDOWN-1.0: {diag.pc_paydown_compliant_count})"
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2009,7 +2106,7 @@ pub fn WebizenBrowserApp() -> Element {
             // =================================================================
             footer {
                 style: "{footer_style}",
-                span { "Webizen Browser · {total_w}×{total_h} · Etalon GPU · Chora · QualiaDB" }
+                span { "Webizen Browser · {total_w}×{total_h} · Etalon GPU · Chora · QualiaDB · serene-hospitality-default" }
                 div {
                     style: "display: flex; flex-direction: row; align-items: center; gap: 8px;",
                     span {
@@ -2065,6 +2162,7 @@ fn pill_btn_style(width: usize, active: bool, active_bg: &str, pal: ChromePalett
 
 fn short_title(raw: &str) -> String {
     let trimmed = raw
+        .trim_start_matches("SPATIAL · ")
         .trim_start_matches("3D · ")
         .trim_start_matches("https://")
         .trim_start_matches("http://")
