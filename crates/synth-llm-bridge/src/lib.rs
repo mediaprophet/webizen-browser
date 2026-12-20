@@ -13,10 +13,20 @@
 //!   the local **QualiaDB / Synth daemon** (`http://127.0.0.1:4242`), or an optional
 //!   user-configured localhost OpenAI-compatible inference server.
 
+pub mod epistemic_guard;
+#[cfg(test)]
+mod epistemic_guard_tests;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub use epistemic_guard::{
+    AgentProposalProvenance, EpistemicGuardError, GuardedLlmProposal, HumanSpecialistAttestation,
+    NomenclatureWarning, NomenclatureWarningKind, ProposalMaturityTier, detects_legacy_hex_swatch,
+    scan_v19_nomenclature_warnings, scan_v19_nomenclature_warnings_for_repo,
+    validate_agent_proposal_envelope,
+};
 use etalon_model::inference::{ModelPreparationBudget, PreparedP64};
 use etalon_model::p64::IntegrityMode;
 use serde::{Deserialize, Serialize};
@@ -30,7 +40,7 @@ pub enum SynthLlmError {
     SynthBinaryMissing(String),
     #[error("Synth command execution failed: {0}")]
     SynthExecFailed(String),
-    #[error("empty prompt or asset specification")]
+    #[error("empty prompt or specification")]
     EmptyPrompt,
     #[error("LLM HTTP request failed: {0}")]
     LlmHttpFailed(String),
@@ -40,6 +50,8 @@ pub enum SynthLlmError {
     P64VaultError(String),
     #[error("I/O error writing Synth artifact: {0}")]
     IoError(String),
+    #[error(transparent)]
+    EpistemicGuardViolation(#[from] EpistemicGuardError),
 }
 
 /// Supported LLM execution modes for asset & scenario authoring assistance.
@@ -162,7 +174,7 @@ pub enum SynthActionKind {
     CompilePlaceBundle,
 }
 
-/// Request to create or update a Synth `.vibe` / `.10d` / `.hmc` asset for the active Place.
+/// Request to create or update a Synth `.vibe` / `.10d` / `.hmc` Characterized Form or Engineered Twin.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SynthAssetTask {
     pub task_id: String,
@@ -172,6 +184,10 @@ pub struct SynthAssetTask {
     pub prompt: String,
     pub generated_vibe_source: String,
     pub status_summary: String,
+    #[serde(default)]
+    pub provenance: AgentProposalProvenance,
+    #[serde(default)]
+    pub nomenclature_warnings: Vec<NomenclatureWarning>,
 }
 
 /// Combined Synth + LLM Authoring Session hosted in the browser.
@@ -192,7 +208,7 @@ impl SynthLlmSession {
     }
 
     /// Drafts a clean-room Synth `.vibe` scaffold (using `capability.invoke` + Holographic 10D v2)
-    /// for creating a new asset or updating an existing one, tagged with the active LLM profile.
+    /// tagged with mandatory `qtool:disclosedAgentInvolvement` (`M0`) provenance and v1.9 nomenclature checks.
     pub fn draft_asset_task(
         &mut self,
         action: SynthActionKind,
@@ -209,9 +225,14 @@ impl SynthLlmSession {
         let slug = sanitize_slug(target_slug);
         let task_id = format!("synth-task-{:03}", self.tasks.len() + 1);
         let vibe_src = build_synth_vibe_template(action, &slug, target_repo, trimmed, &self.llm);
+        let uses_hex = detects_legacy_hex_swatch(trimmed) || detects_legacy_hex_swatch(&vibe_src);
+        let provenance =
+            AgentProposalProvenance::for_agent_proposal(ProposalMaturityTier::M0, uses_hex)?;
+        let nomenclature_warnings =
+            scan_v19_nomenclature_warnings_for_repo(trimmed, Some(target_repo));
 
         let status_summary = format!(
-            "Drafted ({:?} via {} · {}) — ready to invoke Synth ({})",
+            "Drafted ({:?} via {} · {} · M0 agent-disclosed) — ready to invoke Synth ({})",
             action,
             self.llm.model_name,
             self.llm.endpoint_url,
@@ -230,6 +251,8 @@ impl SynthLlmSession {
             prompt: trimmed.to_string(),
             generated_vibe_source: vibe_src,
             status_summary,
+            provenance,
+            nomenclature_warnings,
         });
         Ok(self.tasks.last().expect("just pushed"))
     }
@@ -312,14 +335,44 @@ impl SynthLlmSession {
         }
     }
 
+    /// Generates a proposal wrapped with fail-closed `AgentProposalProvenance`
+    /// (`qtool:disclosedAgentInvolvement`, capped at `M0`) and v1.9 nomenclature warnings.
+    pub fn generate_guarded_proposal(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        target_repo: Option<&str>,
+    ) -> Result<GuardedLlmProposal, SynthLlmError> {
+        let content = self.generate_with_llm(system_prompt, user_prompt)?;
+        let uses_hex = detects_legacy_hex_swatch(user_prompt) || detects_legacy_hex_swatch(&content);
+        let provenance =
+            AgentProposalProvenance::for_agent_proposal(ProposalMaturityTier::M0, uses_hex)?;
+        let mut nomenclature_warnings = scan_v19_nomenclature_warnings_for_repo(user_prompt, target_repo);
+        for w in scan_v19_nomenclature_warnings_for_repo(&content, target_repo) {
+            if !nomenclature_warnings.contains(&w) {
+                nomenclature_warnings.push(w);
+            }
+        }
+        Ok(GuardedLlmProposal {
+            content,
+            provenance,
+            nomenclature_warnings,
+        })
+    }
+
     /// Compiles a drafted `SynthAssetTask` into real `.vibe`, `.10d` (Holographic 10D v2 `10d\0`
     /// with `QuantizedMesh`, `HOLO 0x0306` sidecar, and `Materials`), and `.q42` artifacts inside
     /// `place_dir/assets/` (invoking `synth-mcp` CLI when available on disk).
+    ///
+    /// Fails closed if `task.provenance` violates `qtool:disclosedAgentInvolvement` or
+    /// `qprod:HumanAttestationAndMaturityShape`.
     pub fn produce_asset_10d(
         &self,
         task: &SynthAssetTask,
         place_dir: &Path,
     ) -> Result<ProducedAssetArtifacts, SynthLlmError> {
+        validate_agent_proposal_envelope(&task.provenance)?;
+
         let assets_dir = place_dir.join("assets");
         fs::create_dir_all(&assets_dir).map_err(|e| SynthLlmError::IoError(e.to_string()))?;
 
@@ -359,8 +412,19 @@ impl SynthLlmSession {
              vibe_source: \"{}.vibe\"\n\
              holo_v2_field_kind: \"0x0306\"\n\
              layer: \"L1\"\n\
+             disclosed_agent_involvement: {}\n\
+             attested_solely_by_probabilistic_agent: {}\n\
+             maturity_tier: \"{:?}\"\n\
+             uses_legacy_hex_color_fallback: {}\n\
              license: \"CC-BY-NC-ND-4.0\"\n",
-            task.target_slug, task.target_repo, task.target_slug, task.target_slug
+            task.target_slug,
+            task.target_repo,
+            task.target_slug,
+            task.target_slug,
+            task.provenance.disclosed_agent_involvement,
+            task.provenance.attested_solely_by_probabilistic_agent,
+            task.provenance.proposed_maturity_tier,
+            task.provenance.uses_legacy_hex_color_fallback,
         );
         fs::write(&q42_manifest_path, manifest)
             .map_err(|e| SynthLlmError::IoError(e.to_string()))?;
@@ -411,7 +475,7 @@ pub struct ProducedAssetArtifacts {
 /// - Section 8 (`FieldSidecar` / `HOLO 0x0306`): holographic phase-space envelope
 /// - Section 13 (`Materials`): JSON PBR metallic-roughness material
 fn build_canonical_holo_10d_v2_cube(slug: &str) -> Vec<u8> {
-    // 1. QuantizedMesh payload (40-byte mini-header + 8*6 vertex bytes + 12*6 u16 index bytes)
+    // 1. QuantizedMesh parcel (40-byte mini-header + 8*6 vertex bytes + 12*6 u16 index bytes)
     let mut mesh_sec = Vec::new();
     mesh_sec.extend_from_slice(&1u16.to_le_bytes()); // FLAG_U16_INDICES
     mesh_sec.extend_from_slice(&0u16.to_le_bytes());
@@ -450,13 +514,13 @@ fn build_canonical_holo_10d_v2_cube(slug: &str) -> Vec<u8> {
         }
     }
 
-    // 2. FieldSidecar HOLO 0x0306 payload
+    // 2. FieldSidecar HOLO 0x0306 parcel
     let mut holo_sec = Vec::new();
     holo_sec.extend_from_slice(&0x0306u16.to_le_bytes());
     holo_sec.extend_from_slice(b"HOLO");
     holo_sec.extend_from_slice(slug.as_bytes());
 
-    // 3. Materials (section 13) JSON PBR payload
+    // 3. Materials (section 13) JSON PBR parcel
     let mat_sec = serde_json::json!({
         "name": slug,
         "base_color": [0.76, 0.62, 0.44, 1.0],
@@ -506,7 +570,7 @@ fn sanitize_slug(raw: &str) -> String {
         .collect();
     let trimmed = cleaned.trim_matches('-');
     if trimmed.is_empty() {
-        "new-place-asset".to_string()
+        "new-place-form".to_string()
     } else {
         trimmed.to_string()
     }
@@ -527,6 +591,7 @@ fn build_synth_vibe_template(
     };
     format!(
         "// Webizen AI Synth VibeScript ({mode_tag}) — Holographic 10D v2\n\
+         // qtool:disclosedAgentInvolvement = true | maturity_tier = M0 (agent-seeded provisional sketch)\n\
          // Target: qualia://assets/{repo}/{slug}\n\
          // Assistant Profile: {:?} ({})\n\
          // Brief: {prompt}\n\n\
@@ -537,6 +602,8 @@ fn build_synth_vibe_template(
              \"mode\": \"{mode_tag}\",\n\
              \"quality_profile\": \"production16\",\n\
              \"holo_v2_required\": true,\n\
+             \"disclosed_agent_involvement\": true,\n\
+             \"maturity_tier\": \"M0\",\n\
              \"prompt\": brief\n\
          }});\n",
         llm.mode, llm.model_name
