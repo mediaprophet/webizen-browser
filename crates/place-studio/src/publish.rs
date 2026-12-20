@@ -74,9 +74,44 @@ pub fn validate_for_publish(project: &PlaceManifoldProject) -> PublishValidation
     }
 
     if project.local_save_dir.is_none() {
-        blockers.push("Save the place locally first so Synth/publisher can seal the manifest".to_string());
+        blockers.push("Save the Characterized Place locally first so Synth/publisher can seal the manifest".to_string());
     } else {
         checks.push("Local manifold manifest persisted to disk".to_string());
+    }
+
+    match project.publish_gate.validate() {
+        Ok(()) => checks.push(format!(
+            "v1.9 publish gate passed ({:?}, hospitality={}, PC-PAYDOWN-1.0)",
+            project.publish_gate.maturity_tier, project.publish_gate.hospitality_profile
+        )),
+        Err(err) => blockers.push(err.to_string()),
+    }
+
+    if let Err(err) = project.micro_lens_scale_range.validate() {
+        blockers.push(err.to_string());
+    }
+
+    for inst in &project.instances {
+        let category = inst.overrides.tags.get(1).map(String::as_str).unwrap_or("");
+        if let Err(err) = inst
+            .entity_class
+            .validate_against_source(&inst.source_repo, category)
+        {
+            blockers.push(format!("{}: {err}", inst.instance_id));
+        }
+        if let Err(err) = inst.micro_lens_scale_range.validate() {
+            blockers.push(format!("{}: {err}", inst.instance_id));
+        }
+        if let Some(ref mat) = inst.material_spec
+            && let Err(err) = mat.validate()
+        {
+            blockers.push(format!("{}: {err}", inst.instance_id));
+        }
+        for cohort in &inst.cohorts {
+            if let Err(err) = cohort.validate() {
+                blockers.push(format!("{}: {err}", inst.instance_id));
+            }
+        }
     }
 
     PublishValidationReport {

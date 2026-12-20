@@ -15,6 +15,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::catalog::DiscoveredAsset;
+use crate::v19_place_governance::{
+    MicroLensScaleRange, PlaceEntityClass, PlaceGovernanceError, PlaceMaterialPhysicalSpec,
+    PlaceMaturityPublishGate, StructuralCohortSummary,
+};
 
 #[derive(Debug, Error)]
 pub enum PlaceIoError {
@@ -63,7 +67,8 @@ impl Default for Transform3d {
     }
 }
 
-/// Per-instance override (`IOVR`) attached to a placed asset reference without mutating leaf `.10d`s.
+/// Per-instance override (`IOVR`) attached to a placed Characterized Form or Engineered Twin
+/// without mutating leaf `.10d` containers.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstanceOverride {
     pub display_label: Option<String>,
@@ -72,7 +77,7 @@ pub struct InstanceOverride {
     pub properties: BTreeMap<String, String>,
 }
 
-/// Two-tier constituency instance (`AREF` + `INST` + `IOVR`) placed inside a local Place manifold.
+/// Two-tier constituency instance (`AREF` + `INST` + `IOVR`) placed inside a Characterized Place.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlacedAssetInstance {
     pub instance_id: String,
@@ -82,9 +87,21 @@ pub struct PlacedAssetInstance {
     pub local_artifact_path: Option<PathBuf>,
     pub transform: Transform3d,
     pub overrides: InstanceOverride,
+    #[serde(default)]
+    pub entity_class: PlaceEntityClass,
+    #[serde(default)]
+    pub material_spec: Option<PlaceMaterialPhysicalSpec>,
+    #[serde(default)]
+    pub micro_lens_scale_range: MicroLensScaleRange,
+    #[serde(default)]
+    pub cohorts: Vec<StructuralCohortSummary>,
 }
 
-/// Authorable local Place manifold project ready for local save and downstream online publishing.
+const fn default_place_entity_class() -> PlaceEntityClass {
+    PlaceEntityClass::CharacterizedPlaceStep
+}
+
+/// Authorable local Characterized Place (`STEP`) manifold ready for local save and publishing.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PlaceManifoldProject {
     pub schema: String,
@@ -93,6 +110,12 @@ pub struct PlaceManifoldProject {
     pub scenario_vibe_path: Option<String>,
     pub scenario_n3_path: Option<String>,
     pub local_save_dir: Option<PathBuf>,
+    #[serde(default = "default_place_entity_class")]
+    pub entity_class: PlaceEntityClass,
+    #[serde(default)]
+    pub publish_gate: PlaceMaturityPublishGate,
+    #[serde(default)]
+    pub micro_lens_scale_range: MicroLensScaleRange,
 }
 
 impl PlaceManifoldProject {
@@ -104,10 +127,13 @@ impl PlaceManifoldProject {
             scenario_vibe_path: None,
             scenario_n3_path: None,
             local_save_dir: None,
+            entity_class: PlaceEntityClass::CharacterizedPlaceStep,
+            publish_gate: PlaceMaturityPublishGate::default(),
+            micro_lens_scale_range: MicroLensScaleRange::default(),
         }
     }
 
-    /// Places a discovered asset into the manifold on a radial spiral so added items never stack at (0,0,0).
+    /// Places a discovered Characterized Form or Engineered Twin on a radial spiral so items never stack.
     pub fn add_discovered_asset(&mut self, asset: &DiscoveredAsset) -> &PlacedAssetInstance {
         let idx = self.instances.len();
         let angle = (idx as f64) * 1.15;
@@ -124,6 +150,7 @@ impl PlaceManifoldProject {
             "ecopunk" => "#2dd4bf",
             _ => "#818cf8",
         };
+        let entity_class = PlaceEntityClass::for_repo_and_category(&asset.repo_name, &asset.category);
 
         self.instances.push(PlacedAssetInstance {
             instance_id,
@@ -141,8 +168,42 @@ impl PlaceManifoldProject {
                 tags: vec![asset.repo_name.clone(), asset.category.clone()],
                 properties: BTreeMap::new(),
             },
+            entity_class,
+            material_spec: None,
+            micro_lens_scale_range: MicroLensScaleRange::default(),
+            cohorts: Vec::new(),
         });
         self.instances.last().expect("just pushed")
+    }
+
+    /// Binds a validated `.m64` + 8-band `.emf` `PlaceMaterialPhysicalSpec` to a placed instance.
+    pub fn set_instance_material_spec(
+        &mut self,
+        instance_id: &str,
+        spec: PlaceMaterialPhysicalSpec,
+    ) -> Result<bool, PlaceGovernanceError> {
+        spec.validate()?;
+        if let Some(inst) = self.instances.iter_mut().find(|i| i.instance_id == instance_id) {
+            inst.material_spec = Some(spec);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Attaches a validated `StructuralCohortSummary` to a placed instance.
+    pub fn add_instance_cohort(
+        &mut self,
+        instance_id: &str,
+        cohort: StructuralCohortSummary,
+    ) -> Result<bool, PlaceGovernanceError> {
+        cohort.validate()?;
+        if let Some(inst) = self.instances.iter_mut().find(|i| i.instance_id == instance_id) {
+            inst.cohorts.push(cohort);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn remove_instance(&mut self, instance_id: &str) -> bool {
@@ -201,7 +262,7 @@ impl PlaceManifoldProject {
         };
         scene.add_node(SceneNode {
             id: self.place.place_uri.clone(),
-            position: center.clone(),
+            position: center,
             color: "#38bdf8".to_string(),
             radius: 20.0,
             alpha: 0.98,
@@ -223,7 +284,7 @@ impl PlaceManifoldProject {
                 .unwrap_or_else(|| "#34d399".to_string());
             scene.add_node(SceneNode {
                 id: inst.instance_id.clone(),
-                position: pos.clone(),
+                position: pos,
                 color,
                 radius: 13.0,
                 alpha: 0.94,
@@ -232,7 +293,7 @@ impl PlaceManifoldProject {
                 ..SceneNode::default()
             });
             scene.edges.push(SceneEdge {
-                from: center.clone(),
+                from: center,
                 to: pos,
                 color: "#334155".to_string(),
                 width: 1.5,
@@ -298,8 +359,13 @@ impl PlaceManifoldProject {
 
     pub fn render_q42_yaml_manifest(&self) -> String {
         let mut out = format!(
-            "# Webizen Place Manifold Manifest (Two-Tier AREF/INST Constituency)\n\
+            "# Webizen Characterized Place Manifest (Two-Tier AREF/INST Constituency)\n\
              schema: yaml-ld-q42/v2\n\
+             entity_class: \"{}\"\n\
+             hospitality_profile: \"{}\"\n\
+             maturity_tier: \"{:?}\"\n\
+             pc_paydown_free_for_natural_persons: {}\n\
+             pc_paydown_perpetual_fees_prohibited: {}\n\
              place_uri: \"{}\"\n\
              slug: \"{}\"\n\
              name: \"{}\"\n\
@@ -312,6 +378,11 @@ impl PlaceManifoldProject {
              layers: [L0, L1, L5]\n\
              constituency_mode: two-tier-aref-inst\n\
              instances:\n",
+            self.entity_class.qdb_class_iri(),
+            self.publish_gate.hospitality_profile,
+            self.publish_gate.maturity_tier,
+            self.publish_gate.license_attribution.free_for_natural_persons,
+            self.publish_gate.license_attribution.perpetual_fees_prohibited,
             self.place.place_uri,
             self.place.slug,
             self.place.name,
@@ -323,8 +394,9 @@ impl PlaceManifoldProject {
         );
         for inst in &self.instances {
             out.push_str(&format!(
-                "  - id: \"{}\"\n    aref: \"{}\"\n    repo: \"{}\"\n    position: [{:.3}, {:.3}, {:.3}]\n",
+                "  - id: \"{}\"\n    entity_class: \"{}\"\n    aref: \"{}\"\n    repo: \"{}\"\n    position: [{:.3}, {:.3}, {:.3}]\n",
                 inst.instance_id,
+                inst.entity_class.qdb_class_iri(),
                 inst.asset_uri,
                 inst.source_repo,
                 inst.transform.position[0],
