@@ -4,18 +4,26 @@
 //! Compiles a [`ScenarioGraph`] into native **VibeScript (`.vibe`)** and **N3 Logic (`.n3`)**
 //! so authored dialogue trees and environment paths execute natively inside QualiaDB/Webizen.
 
+use crate::instructive_direction::{NS_QDB, NS_QHMC, NS_QREL, NS_VIBE, NS_WEBIZEN, NS_XSD};
 use crate::model::{ScenarioGraph, StateValue};
 
 /// Emits a clean VibeScript (`.vibe`) module implementing the scenario's initial state,
-/// dialogue nodes, and trigger dispatch table.
+/// dialogue nodes, Instructive Directions (`direction aura|pulse`), and trigger dispatch table.
 pub fn compile_to_vibescript(graph: &ScenarioGraph) -> String {
     let mut out = format!(
         "// Auto-compiled by Webizen Scenario Studio\n\
          // Scenario: {} ({})\n\
-         // Place: {}\n\n\
+         // Characterized Place: {}\n\
+         // Hospitality: {} | Maturity: {:?}\n\n\
          let scenario_id = \"{}\";\n\
          let entry_node = \"{}\";\n",
-        graph.title, graph.scenario_id, graph.place_uri, graph.scenario_id, graph.entry_node_id
+        graph.title,
+        graph.scenario_id,
+        graph.place_uri,
+        graph.maturity_header.hospitality_profile,
+        graph.maturity_header.maturity_tier,
+        graph.scenario_id,
+        graph.entry_node_id
     );
 
     out.push_str("\n// Initial World State\n");
@@ -24,6 +32,15 @@ pub fn compile_to_vibescript(graph: &ScenarioGraph) -> String {
             StateValue::Bool(b) => out.push_str(&format!("let state_{k} = {b};\n")),
             StateValue::Int(i) => out.push_str(&format!("let state_{k} = {i};\n")),
             StateValue::Text(s) => out.push_str(&format!("let state_{k} = \"{}\";\n", escape(s))),
+        }
+    }
+
+    if !graph.instructive_directions.is_empty() {
+        out.push_str("\n// Instructive Direction Envelopes (vibe::puppeteer)\n");
+        for dir in &graph.instructive_directions {
+            if let Ok(stmt) = dir.to_vibescript() {
+                out.push_str(&stmt);
+            }
         }
     }
 
@@ -45,23 +62,39 @@ pub fn compile_to_vibescript(graph: &ScenarioGraph) -> String {
              \"scenario_id\": \"{}\",\n\
              \"place_uri\": \"{}\",\n\
              \"node_count\": {},\n\
-             \"trigger_count\": {}\n\
+             \"trigger_count\": {},\n\
+             \"direction_count\": {},\n\
+             \"cohort_count\": {}\n\
          }});\n",
         graph.scenario_id,
         graph.place_uri,
         graph.nodes.len(),
-        graph.triggers.len()
+        graph.triggers.len(),
+        graph.instructive_directions.len(),
+        graph.cohort_targets.len()
     ));
 
     out
 }
 
 /// Emits Notation3 (`.n3`) semantic triples & rules describing the scenario's actors,
-/// dialogue graph, and branching paths for QualiaDB `.q42` ingestion.
+/// dialogue graph, v1.9 maturity/hospitality header, cohorts, and instructive directions
+/// for QualiaDB `.q42` ingestion.
 pub fn compile_to_n3(graph: &ScenarioGraph) -> String {
+    let scenario_uri = format!(
+        "{}#scenario-{}",
+        graph.place_uri.trim_end_matches('#'),
+        sanitize_id(&graph.scenario_id)
+    );
     let mut out = format!(
         "@prefix qualia: <qualia://ontology/scenario#> .\n\
-         @prefix place: <{}> .\n\n\
+         @prefix place: <{}> .\n\
+         @prefix qdb: <{NS_QDB}> .\n\
+         @prefix qhmc: <{NS_QHMC}> .\n\
+         @prefix qrel: <{NS_QREL}> .\n\
+         @prefix vibe: <{NS_VIBE}> .\n\
+         @prefix webizen: <{NS_WEBIZEN}> .\n\
+         @prefix xsd: <{NS_XSD}> .\n\n\
          qualia:scenario_{} a qualia:Scenario ;\n\
              qualia:title \"{}\" ;\n\
              qualia:entryNode qualia:node_{} .\n\n",
@@ -70,6 +103,21 @@ pub fn compile_to_n3(graph: &ScenarioGraph) -> String {
         escape(&graph.title),
         sanitize_id(&graph.entry_node_id),
     );
+
+    if let Ok(header_n3) = graph.maturity_header.to_v19_n3(&scenario_uri) {
+        out.push_str(&header_n3);
+        out.push('\n');
+    }
+    for cohort in &graph.cohort_targets {
+        if let Ok(cohort_n3) = cohort.to_v19_n3(&scenario_uri) {
+            out.push_str(&cohort_n3);
+        }
+    }
+    for dir in &graph.instructive_directions {
+        if let Ok(dir_n3) = dir.to_v19_n3(&scenario_uri) {
+            out.push_str(&dir_n3);
+        }
+    }
 
     for actor in &graph.actors {
         out.push_str(&format!(
@@ -250,7 +298,7 @@ mod tests {
             start_dialogue_node: Some("river-check".to_string()),
             effects: vec![StateEffect::EmitWorldEvent {
                 event_name: "gauge_clicked".to_string(),
-                payload: "asset-river-gauge-10d".to_string(),
+                parcel: "asset-river-gauge-10d".to_string(),
             }],
         });
 

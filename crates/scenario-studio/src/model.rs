@@ -8,6 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::instructive_direction::{
+    COHORT_TARGET_ALL, CohortTargetSpec, InstructiveDirectionSpec, ScenarioMaturityHeader,
+    validate_pulse_trigger_cadence,
+};
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StateValue {
     Bool(bool),
@@ -35,7 +40,11 @@ pub enum StateEffect {
     AddCounter { key: String, delta: i64 },
     SetText { key: String, value: String },
     ToggleAssetVisibility { instance_id: String, visible: bool },
-    EmitWorldEvent { event_name: String, payload: String },
+    EmitWorldEvent {
+        event_name: String,
+        #[serde(alias = "payload")]
+        parcel: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,7 +52,7 @@ pub struct ScenarioActor {
     pub actor_id: String,
     pub display_name: String,
     pub role: String,
-    /// Optional placed asset instance ID in the active Place manifold.
+    /// Optional placed Characterized Form instance ID in the active Place manifold.
     pub bound_instance_id: Option<String>,
 }
 
@@ -83,7 +92,7 @@ pub struct EnvironmentTrigger {
     pub effects: Vec<StateEffect>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScenarioGraph {
     pub scenario_id: String,
     pub title: String,
@@ -93,6 +102,12 @@ pub struct ScenarioGraph {
     pub actors: Vec<ScenarioActor>,
     pub nodes: Vec<DialogueNode>,
     pub triggers: Vec<EnvironmentTrigger>,
+    #[serde(default)]
+    pub maturity_header: ScenarioMaturityHeader,
+    #[serde(default)]
+    pub cohort_targets: Vec<CohortTargetSpec>,
+    #[serde(default)]
+    pub instructive_directions: Vec<InstructiveDirectionSpec>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,18 +185,88 @@ impl ScenarioGraph {
         self.triggers.retain(|t| t.trigger_id != trigger_id);
         self.triggers.len() != before
     }
+
+    pub fn upsert_cohort_target(&mut self, cohort: CohortTargetSpec) {
+        if let Some(existing) = self
+            .cohort_targets
+            .iter_mut()
+            .find(|c| c.cohort_id == cohort.cohort_id)
+        {
+            *existing = cohort;
+        } else {
+            self.cohort_targets.push(cohort);
+        }
+    }
+
+    pub fn upsert_instructive_direction(&mut self, direction: InstructiveDirectionSpec) {
+        if let Some(existing) = self
+            .instructive_directions
+            .iter_mut()
+            .find(|d| d.direction_id == direction.direction_id)
+        {
+            *existing = direction;
+        } else {
+            self.instructive_directions.push(direction);
+        }
+    }
 }
 
-/// Validates dialogue links, actor bindings, and trigger targets before compiling or publishing.
+/// Validates dialogue links, actor bindings, trigger targets, v1.9 maturity/Harding
+/// safety headers, cohorts, and instructive directions before compiling or publishing.
 pub fn validate_scenario(graph: &ScenarioGraph) -> Vec<ScenarioIssue> {
     let mut issues = Vec::new();
     let node_ids: BTreeSet<&str> = graph.nodes.iter().map(|n| n.node_id.as_str()).collect();
     let actor_ids: BTreeSet<&str> = graph.actors.iter().map(|a| a.actor_id.as_str()).collect();
+    let cohort_ids: BTreeSet<u32> = graph.cohort_targets.iter().map(|c| c.cohort_id).collect();
 
     if !node_ids.contains(graph.entry_node_id.as_str()) {
         issues.push(ScenarioIssue {
             severity: "error".to_string(),
             message: format!("Entry node '{}' does not exist", graph.entry_node_id),
+        });
+    }
+
+    if let Err(err) = graph.maturity_header.validate() {
+        issues.push(ScenarioIssue {
+            severity: "error".to_string(),
+            message: format!("Maturity/hospitality header invalid: {err}"),
+        });
+    }
+
+    for cohort in &graph.cohort_targets {
+        if let Err(err) = cohort.validate() {
+            issues.push(ScenarioIssue {
+                severity: "error".to_string(),
+                message: format!("Cohort {} invalid: {err}", cohort.cohort_id),
+            });
+        }
+    }
+
+    for dir in &graph.instructive_directions {
+        if let Err(err) = dir.validate() {
+            issues.push(ScenarioIssue {
+                severity: "error".to_string(),
+                message: format!("Instructive direction '{}' invalid: {err}", dir.direction_id),
+            });
+        }
+        if dir.target_cohort_id != COHORT_TARGET_ALL
+            && !cohort_ids.is_empty()
+            && !cohort_ids.contains(&dir.target_cohort_id)
+        {
+            issues.push(ScenarioIssue {
+                severity: "warning".to_string(),
+                message: format!(
+                    "Instructive direction '{}' targets undeclared cohort {}",
+                    dir.direction_id, dir.target_cohort_id
+                ),
+            });
+        }
+    }
+
+    if let Err(err) = validate_pulse_trigger_cadence(&graph.instructive_directions) {
+        issues.push(ScenarioIssue {
+            severity: "error".to_string(),
+            message: format!("Pulse trigger cadence invalid: {err}"),
         });
     }
 
@@ -293,7 +378,7 @@ pub fn starter_civics_scenario(place_uri: &str) -> ScenarioGraph {
                 tone: "informative".to_string(),
                 entry_effects: vec![StateEffect::EmitWorldEvent {
                     event_name: "highlight_biosphere_layer".to_string(),
-                    payload: "L5".to_string(),
+                    parcel: "L5".to_string(),
                 }],
                 choices: vec![DialogueChoice {
                     choice_id: "to-pavilion-informed".to_string(),
@@ -340,5 +425,8 @@ pub fn starter_civics_scenario(place_uri: &str) -> ScenarioGraph {
             start_dialogue_node: Some("welcome".to_string()),
             effects: vec![],
         }],
+        maturity_header: ScenarioMaturityHeader::default(),
+        cohort_targets: Vec::new(),
+        instructive_directions: Vec::new(),
     }
 }

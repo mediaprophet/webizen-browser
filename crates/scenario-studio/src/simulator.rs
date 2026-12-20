@@ -98,9 +98,9 @@ impl ScenarioSimulator {
             }
             StateEffect::EmitWorldEvent {
                 event_name,
-                payload,
+                parcel,
             } => {
-                self.event_log.push(format!("{event_name}({payload})"));
+                self.event_log.push(format!("{event_name}({parcel})"));
             }
         }
     }
@@ -175,7 +175,7 @@ impl ScenarioSimulator {
         self.current_view(graph)
     }
 
-    /// Fires matching `OnPick3dEntity` triggers when the user clicks a placed 3D asset or bound actor.
+    /// Fires matching `OnPick3dEntity` triggers when the user selects a placed Characterized Form or bound actor.
     pub fn fire_pick_3d_entity(
         &mut self,
         graph: &ScenarioGraph,
