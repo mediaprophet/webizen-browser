@@ -3,18 +3,31 @@
 
 #![forbid(unsafe_code)]
 
-//! Host-side bridge for sandboxed traditional-web 2D tabs (`http://`, `https://`, `solid://`).
+//! Host-side bridge for sandboxed traditional-web 2D tabs (`http://`, `https://`).
 //!
 //! Spawns the isolated clean-room Chora worker (`chora-2d-worker.exe`) automatically from
 //! the sibling executable directory (or `WEBIZEN_CHORA_WORKER_BIN`), receives live rasterized
-//! `RGBA8` frames from `render-vello-etalon` + `text-parley`, and blits them 1:1 onto Aether's
-//! shared Etalon GPU surface via a dedicated WGSL textured-quad pipeline.
+//! `RGBA8` frames from `render-vello-etalon` + `text-parley`, enforces dual-stack isolation
+//! and `OUT-05` Harding `< 3 Hz` flash safety, and blits frames 1:1 onto Aether's shared
+//! Etalon GPU surface via a dedicated WGSL textured-quad pipeline.
+
+pub mod isolation_and_safety;
+#[cfg(test)]
+mod isolation_and_safety_tests;
+
+pub use isolation_and_safety::{
+    AdmittedLegacyTarget, HARDING_MAX_FLASH_HZ, HARDING_MAX_TRANSITIONS_PER_SEC,
+    HARDING_MIN_LUMINANCE_DELTA, HARDING_WINDOW_MS, HardingFlashSafetyMonitor,
+    HardingFrameDecision, HardingSafetyTelemetry, LegacyViewportIsolationBoundary,
+    PrivilegedEcosystemCapability, SERENE_HOSPITALITY_DEFAULT_ID, ViewportIsolationError,
+};
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use aether_native::{
     EtalonFrameContext, EtalonSurfaceDelegate, EtalonSurfaceError, RenderOutcome,
@@ -153,6 +166,8 @@ pub struct Chora2dDocumentStatus {
     #[serde(default)]
     pub hovered_link: Option<String>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub harding_safety: HardingSafetyTelemetry,
 }
 
 #[derive(Clone, Default)]
@@ -252,6 +267,9 @@ pub struct Chora2dViewportDelegate {
     pending_key_action: Option<String>,
     gpu_needs_upload: bool,
     gpu_state: Option<BlitGpuState>,
+    harding_monitor: HardingFlashSafetyMonitor,
+    start_instant: Instant,
+    last_isolation_error: Option<String>,
 }
 
 impl Chora2dViewportDelegate {
@@ -279,6 +297,18 @@ impl Chora2dViewportDelegate {
             pending_key_action: None,
             gpu_needs_upload: false,
             gpu_state: None,
+            harding_monitor: HardingFlashSafetyMonitor::new(),
+            start_instant: Instant::now(),
+            last_isolation_error: None,
+        }
+    }
+
+    fn record_isolation_rejection(&mut self, err: ViewportIsolationError) {
+        let msg = err.to_string();
+        self.last_isolation_error = Some(msg.clone());
+        if let Ok(mut guard) = self.handle.inner.lock() {
+            guard.status.last_error = Some(msg);
+            guard.status.harding_safety = self.harding_monitor.telemetry();
         }
     }
 
@@ -301,19 +331,29 @@ impl Chora2dViewportDelegate {
                     url,
                     html,
                     enable_js,
-                } => {
-                    self.current_url = url;
-                    self.current_html = Some(html);
-                    self.enable_js = enable_js;
-                    self.scroll_y = 0.0;
-                    self.dirty = true;
-                }
+                } => match LegacyViewportIsolationBoundary::admit_target_url(&url) {
+                    Ok(_) => {
+                        self.current_url = url;
+                        self.current_html = Some(html);
+                        self.enable_js = enable_js;
+                        self.scroll_y = 0.0;
+                        self.last_isolation_error = None;
+                        self.dirty = true;
+                    }
+                    Err(err) => self.record_isolation_rejection(err),
+                },
                 Chora2dCommand::NavigateUrl { url, enable_js } => {
-                    self.current_url = url;
-                    self.current_html = None;
-                    self.enable_js = enable_js;
-                    self.scroll_y = 0.0;
-                    self.dirty = true;
+                    match LegacyViewportIsolationBoundary::admit_target_url(&url) {
+                        Ok(_) => {
+                            self.current_url = url;
+                            self.current_html = None;
+                            self.enable_js = enable_js;
+                            self.scroll_y = 0.0;
+                            self.last_isolation_error = None;
+                            self.dirty = true;
+                        }
+                        Err(err) => self.record_isolation_rejection(err),
+                    }
                 }
                 Chora2dCommand::ScrollBy { dy, .. } => {
                     self.scroll_y = (self.scroll_y + dy).max(0.0);
@@ -334,6 +374,22 @@ impl Chora2dViewportDelegate {
         }
         self.last_extent = extent;
         self.dirty = false;
+
+        if let Err(err) = LegacyViewportIsolationBoundary::admit_target_url(&self.current_url) {
+            let status = Chora2dDocumentStatus {
+                url: self.current_url.clone(),
+                title: "Blocked by Dual-Stack Isolation".to_string(),
+                worker_connected: false,
+                last_error: Some(err.to_string()),
+                harding_safety: self.harding_monitor.telemetry(),
+                ..Default::default()
+            };
+            self.last_isolation_error = status.last_error.clone();
+            if let Ok(mut guard) = self.handle.inner.lock() {
+                guard.status = status;
+            }
+            return;
+        }
 
         let req = WorkerRenderRequest {
             url: self.current_url.clone(),
@@ -364,6 +420,8 @@ impl Chora2dViewportDelegate {
             url: self.current_url.clone(),
             title: self.current_url.clone(),
             worker_connected: self.worker.is_some(),
+            last_error: self.last_isolation_error.clone(),
+            harding_safety: self.harding_monitor.telemetry(),
             ..Default::default()
         };
 
@@ -382,24 +440,46 @@ impl Chora2dViewportDelegate {
                 if parsed.frame_written
                     && parsed.frame_width > 0
                     && parsed.frame_height > 0
-                    && let Ok(bytes) = fs::read(&self.frame_file_path)
+                    && let Ok(mut bytes) = fs::read(&self.frame_file_path)
                 {
                     let expected = (parsed.frame_width as usize) * (parsed.frame_height as usize) * 4;
                     if bytes.len() == expected {
+                        let ts_ms = self.start_instant.elapsed().as_millis() as u64;
+                        let decision = self.harding_monitor.evaluate_rgba8_frame(&bytes, ts_ms);
+                        if let HardingFrameDecision::AttenuateLuminanceDelta { clamp_factor } = decision {
+                            let prev = self.frame_rgba.as_ref().map(|(_, _, buf)| buf.as_slice());
+                            HardingFlashSafetyMonitor::attenuate_rgba8_in_place(
+                                prev,
+                                &mut bytes,
+                                clamp_factor,
+                            );
+                        }
                         self.frame_rgba = Some((parsed.frame_width, parsed.frame_height, bytes));
                         self.gpu_needs_upload = true;
                     }
                 }
                 if let Some(next_url) = &parsed.submitted_url {
-                    self.current_url = next_url.clone();
-                    self.current_html = None;
-                    self.scroll_y = 0.0;
-                    self.dirty = true;
+                    match LegacyViewportIsolationBoundary::admit_target_url(next_url) {
+                        Ok(_) => {
+                            self.current_url = next_url.clone();
+                            self.current_html = None;
+                            self.scroll_y = 0.0;
+                            self.last_isolation_error = None;
+                            self.dirty = true;
+                        }
+                        Err(err) => {
+                            self.last_isolation_error = Some(err.to_string());
+                        }
+                    }
                 }
                 self.links = parsed.links.clone();
                 status = parsed;
                 status.worker_connected = true;
                 status.hovered_link = self.hovered_link.clone();
+                if status.last_error.is_none() {
+                    status.last_error = self.last_isolation_error.clone();
+                }
+                status.harding_safety = self.harding_monitor.telemetry();
             }
         }
 
@@ -655,12 +735,24 @@ impl EtalonSurfaceDelegate for Chora2dViewportDelegate {
                 }
             }
             UiEvent::PointerUp(ptr) => {
-                if let Some(link) = self.hit_test_link(ptr.element.x, ptr.element.y) {
-                    self.current_url = link.href.clone();
-                    self.current_html = None;
-                    self.scroll_y = 0.0;
-                    self.hovered_link = None;
-                    self.dirty = true;
+                if let Some(href) = self
+                    .hit_test_link(ptr.element.x, ptr.element.y)
+                    .map(|link| link.href.clone())
+                {
+                    match LegacyViewportIsolationBoundary::admit_target_url(&href) {
+                        Ok(_) => {
+                            self.current_url = href;
+                            self.current_html = None;
+                            self.scroll_y = 0.0;
+                            self.hovered_link = None;
+                            self.last_isolation_error = None;
+                            self.dirty = true;
+                        }
+                        Err(err) => {
+                            self.hovered_link = None;
+                            self.record_isolation_rejection(err);
+                        }
+                    }
                 } else {
                     self.pending_click = Some((ptr.element.x, ptr.element.y));
                     self.dirty = true;
@@ -747,5 +839,43 @@ mod tests {
         );
         let _scene = delegate.paint_fallback(800, 600, 1.0);
         assert_eq!(handle.status().url, "https://example.org");
+        assert_eq!(
+            handle.status().harding_safety.hospitality_profile,
+            SERENE_HOSPITALITY_DEFAULT_ID
+        );
+    }
+
+    #[test]
+    fn delegate_rejects_native_qualia_navigation_without_downgrading() {
+        let handle = Chora2dViewportHandle::new();
+        let mut delegate = Chora2dViewportDelegate::new(
+            handle.clone(),
+            "https://example.org".to_string(),
+            default_traditional_web_start_html(),
+        );
+        let _ = delegate.paint_fallback(800, 600, 1.0);
+
+        handle.send(Chora2dCommand::NavigateUrl {
+            url: "qualia://places/cotter-bend".to_string(),
+            enable_js: false,
+        });
+        let _ = delegate.paint_fallback(800, 600, 1.0);
+        let status = handle.status();
+        assert_eq!(status.url, "https://example.org");
+        assert!(
+            status
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("must not downgrade"))
+        );
+
+        // Backward-compatible Chora2dDocumentStatus deserialization without harding_safety.
+        let mut val = serde_json::to_value(&status).unwrap();
+        val.as_object_mut().unwrap().remove("harding_safety");
+        let decoded: Chora2dDocumentStatus = serde_json::from_value(val).unwrap();
+        assert_eq!(
+            decoded.harding_safety.hospitality_profile,
+            SERENE_HOSPITALITY_DEFAULT_ID
+        );
     }
 }
