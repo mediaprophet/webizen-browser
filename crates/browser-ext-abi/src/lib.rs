@@ -7,9 +7,18 @@
 //! Personalisation and Social-Web capabilities to be installed, upgraded, or rolled back
 //! over time as QECP-signed `.qap` / VibeScript modules without rebuilding the browser binary.
 
+pub mod native_surface_abi;
+#[cfg(test)]
+mod native_surface_abi_tests;
+
 use std::collections::{BTreeMap, BTreeSet};
 
-use browser_core::{TabId, TabKind};
+use browser_core::{
+    AssistiveDiagnostic, CommonsMaturityTier, TabId, TabKind, TabManager, ViewportSurfaceKind,
+};
+pub use native_surface_abi::{
+    NativeSurfaceRequest, NativeSurfaceResponse, SanctuaryQuarantineManager,
+};
 pub use qap_format_core::{QecpKeypair, QecpPublicKey};
 use qap_format_core::{QapContainerReader, QapContainerWriter, QapEntrySectionKind};
 use serde::{Deserialize, Serialize};
@@ -24,6 +33,11 @@ pub enum ExtHostError {
     AbiMismatch { host: u32, module: u32 },
     #[error("extension '{0}' is not staged in quarantine")]
     NotStaged(String),
+    #[error("extension '{module_id}' is not activated (state={state:?}; collect != activate)")]
+    ExtensionNotActivated {
+        module_id: String,
+        state: ModuleLifecycleState,
+    },
     #[error("extension '{0}' failed QECP signature verification")]
     UnverifiedSignature(String),
     #[error("invalid .qap container: {0}")]
@@ -32,6 +46,27 @@ pub enum ExtHostError {
     CapabilityDenied(CapabilityScope),
     #[error("no previous version available to roll back for '{0}'")]
     NoRollbackTarget(String),
+    #[error("target tab {0:?} not found")]
+    TabNotFound(TabId),
+    #[error(
+        "dual-stack isolation violation: tab {tab_id:?} on {surface:?} cannot grant {capability:?}"
+    )]
+    LegacyWebIsolationViolation {
+        tab_id: TabId,
+        surface: ViewportSurfaceKind,
+        capability: CapabilityScope,
+    },
+    #[error("epistemic annotation validation failed: {0}")]
+    EpistemicValidationFailed(String),
+    #[error("commons maturity gate rejected tier {tier:?} with {} diagnostic(s)", diagnostics.len())]
+    MaturityGateRejected {
+        tier: CommonsMaturityTier,
+        diagnostics: Vec<AssistiveDiagnostic>,
+    },
+    #[error("invalid live Look-Dev delta: {0}")]
+    InvalidLookDevDelta(String),
+    #[error("invalid presentation lens request: {0}")]
+    InvalidLensRequest(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -40,6 +75,8 @@ pub enum ExtensionDomain {
     SocialWeb,
     WorldLens,
     Inspector,
+    LookDevStudio,
+    AssistiveDiagnostics,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -49,6 +86,9 @@ pub enum UiSlot {
     OmniboxAction,
     World3dHud,
     ContextMenu,
+    SpatialLensHud,
+    LookDevDrawer,
+    SourceWhisperOverlay,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -62,6 +102,25 @@ pub enum CapabilityScope {
     QdnfPeerChannel,
     ReadActiveTabMetadata,
     Read3dPickSelection,
+    ReadEpistemicDiagnostics,
+    PublishSourceWhisper,
+    ProposeLookDevDelta,
+    RequestPresentationLensSwitch,
+}
+
+impl CapabilityScope {
+    /// Returns `true` when this capability is restricted strictly to native Qualia/Webizen
+    /// tabs and must NEVER be granted on isolated `http://`/`https://` tabs.
+    pub const fn requires_native_tab(self) -> bool {
+        matches!(
+            self,
+            Self::Read3dPickSelection
+                | Self::ReadEpistemicDiagnostics
+                | Self::PublishSourceWhisper
+                | Self::ProposeLookDevDelta
+                | Self::RequestPresentationLensSwitch
+        )
+    }
 }
 
 /// Declarative UI card emitted by an active `.qap` extension and rendered natively in Aether RSX.
@@ -90,6 +149,14 @@ pub enum BrowserEvent {
     },
     ThemeChanged {
         theme_id: String,
+    },
+    PresentationLensChanged {
+        tab_id: TabId,
+        lens_label: String,
+    },
+    LookDevRevisionUpdated {
+        tab_id: TabId,
+        revision: u64,
     },
 }
 
@@ -182,7 +249,10 @@ impl ExtensionHostRegistry {
             }
         }
 
-        rec.granted_capabilities = approved_capabilities;
+        rec.granted_capabilities = approved_capabilities
+            .intersection(&rec.manifest.requested_capabilities)
+            .copied()
+            .collect();
         rec.state = ModuleLifecycleState::Active;
         Ok(())
     }
@@ -199,9 +269,63 @@ impl ExtensionHostRegistry {
             .take()
             .ok_or_else(|| ExtHostError::NoRollbackTarget(module_id.to_string()))?;
         let restored_version = prev.version.clone();
+        rec.granted_capabilities
+            .retain(|cap| prev.requested_capabilities.contains(cap));
         rec.manifest = *prev;
         rec.state = ModuleLifecycleState::Active;
         Ok(restored_version)
+    }
+
+    /// Disables a staged or active module, revoking runtime invocation until re-activated.
+    pub fn disable_module(&mut self, module_id: &str) -> Result<(), ExtHostError> {
+        let rec = self
+            .modules
+            .get_mut(module_id)
+            .ok_or_else(|| ExtHostError::NotStaged(module_id.to_string()))?;
+        rec.state = ModuleLifecycleState::Disabled;
+        Ok(())
+    }
+
+    pub fn get_record(&self, module_id: &str) -> Option<&ManagedExtensionRecord> {
+        self.modules.get(module_id)
+    }
+
+    /// Verifies fail-closed that `module_id` is explicitly activated (`collect != activate`)
+    /// and holds least-privilege grant for `scope`.
+    pub fn authorize_active_capability(
+        &self,
+        module_id: &str,
+        scope: CapabilityScope,
+    ) -> Result<&ManagedExtensionRecord, ExtHostError> {
+        let rec = self
+            .modules
+            .get(module_id)
+            .ok_or_else(|| ExtHostError::NotStaged(module_id.to_string()))?;
+        if rec.state != ModuleLifecycleState::Active {
+            return Err(ExtHostError::ExtensionNotActivated {
+                module_id: module_id.to_string(),
+                state: rec.state,
+            });
+        }
+        if !rec.manifest.qecp_verified {
+            return Err(ExtHostError::UnverifiedSignature(module_id.to_string()));
+        }
+        if !rec.granted_capabilities.contains(&scope)
+            || !rec.manifest.requested_capabilities.contains(&scope)
+        {
+            return Err(ExtHostError::CapabilityDenied(scope));
+        }
+        Ok(rec)
+    }
+
+    /// Dispatches a capability-scoped native surface request through this registry fail-closed.
+    pub fn dispatch_native_surface_request(
+        &self,
+        tabs: &mut TabManager,
+        module_id: &str,
+        request: &NativeSurfaceRequest,
+    ) -> Result<NativeSurfaceResponse, ExtHostError> {
+        native_surface_abi::dispatch_with_registry(self, tabs, module_id, request)
     }
 
     /// Parses a binary `.qap` (`QAP\0` v1) container, cryptographically verifies its hybrid
@@ -357,17 +481,17 @@ mod tests {
         )
         .expect("seal v2 .qap");
 
-        // Tampering any payload byte inside the .qap must fail closed on QECP verification
+        // Tampering any parcel byte inside the .qap must fail closed on QECP verification
         let mut tampered = qap_v1.clone();
         let mid = tampered.len() / 2;
         tampered[mid] ^= 0xFF;
 
         let mut reg = ExtensionHostRegistry::new();
-        assert!(reg.stage_signed_qap_bytes(&tampered, Some(&trusted_pub)).is_err());
+        assert!(reg.stage_signed_qap_bytes(&tampered, Some(trusted_pub)).is_err());
 
         // Stage v1 into quarantine (`collect != activate`): active list remains empty until approved
         let staged_v1 = reg
-            .stage_signed_qap_bytes(&qap_v1, Some(&trusted_pub))
+            .stage_signed_qap_bytes(&qap_v1, Some(trusted_pub))
             .expect("verify & stage v1 .qap");
         assert!(staged_v1.qecp_verified);
         assert!(reg.active_modules().is_empty(), "collect != activate");
@@ -379,7 +503,7 @@ mod tests {
 
         // Live hot-upgrade to QECP-signed v2
         let staged_v2 = reg
-            .stage_signed_qap_bytes(&qap_v2, Some(&trusted_pub))
+            .stage_signed_qap_bytes(&qap_v2, Some(trusted_pub))
             .expect("verify & stage v2 .qap");
         reg.activate_module(&staged_v2.module_id, caps)
             .expect("activate v2");
