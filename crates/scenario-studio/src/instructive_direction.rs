@@ -180,9 +180,9 @@ impl InstructiveDirectionSpec {
     pub fn to_v19_n3(&self, scenario_uri: &str) -> Result<String, InstructiveDirectionError> {
         self.validate()?;
         let base = validate_iri(scenario_uri)?;
-        let frag = sanitize_frag(&self.direction_id);
+        let iri = child_iri(base, &format!("direction-{}", sanitize_frag(&self.direction_id)));
         Ok(format!(
-            "<{base}#direction-{frag}> a vibe:InstructiveDirectionEnvelope ;\n\
+            "<{iri}> a vibe:InstructiveDirectionEnvelope ;\n\
              \x20   qrel:partOfScenario <{base}> ;\n\
              \x20   vibe:directionMode \"{}\" ;\n\
              \x20   vibe:directionModeCode {} ;\n\
@@ -242,8 +242,9 @@ impl CohortTargetSpec {
         self.validate()?;
         let base = validate_iri(scenario_uri)?;
         let q42 = validate_iri(&self.q42_uri)?;
+        let iri = child_iri(base, &format!("cohort-{}", self.cohort_id));
         Ok(format!(
-            "<{base}#cohort-{}> a qhmc:StructuralCohortSelector ;\n\
+            "<{iri}> a qhmc:StructuralCohortSelector ;\n\
              \x20   qrel:partOfScenario <{base}> ;\n\
              \x20   qhmc:cohortId {} ;\n\
              \x20   qhmc:q42Target <{q42}> ;\n\
@@ -253,7 +254,7 @@ impl CohortTargetSpec {
              \x20   qhmc:flexuralRigidityEI \"{:.4e}\"^^xsd:float ;\n\
              \x20   qhmc:structuralDamping \"{:.3}\"^^xsd:float ;\n\
              \x20   qhmc:flags {} .\n",
-            self.cohort_id, self.cohort_id, self.diameter_min_m, self.diameter_max_m,
+            self.cohort_id, self.diameter_min_m, self.diameter_max_m,
             self.matter_id, self.flexural_rigidity_ei, self.structural_damping, self.flags,
         ))
     }
@@ -340,18 +341,14 @@ impl ScenarioMaturityHeader {
                 ));
             }
         }
-        if !self.license_policy.free_for_natural_persons
-            || !self.license_policy.perpetual_fees_prohibited
-        {
+        if !self.license_policy.free_for_natural_persons || !self.license_policy.perpetual_fees_prohibited {
             return Err(InstructiveDirectionError::InvalidPcPaydownPolicy);
         }
         if !self.max_trigger_pulse_rate_hz.is_finite()
             || self.max_trigger_pulse_rate_hz < 0.0
             || self.max_trigger_pulse_rate_hz >= HARDING_MAX_FLASH_RATE_HZ
         {
-            return Err(InstructiveDirectionError::HardingStrobeSafetyViolation {
-                rate_hz: self.max_trigger_pulse_rate_hz,
-            });
+            return Err(InstructiveDirectionError::HardingStrobeSafetyViolation { rate_hz: self.max_trigger_pulse_rate_hz });
         }
         Ok(())
     }
@@ -422,26 +419,28 @@ fn check_non_negative(field: &'static str, value: f32) -> Result<(), Instructive
 
 fn check_range(field: &'static str, value: f32, min: f32, max: f32) -> Result<(), InstructiveDirectionError> {
     if !value.is_finite() { return Err(InstructiveDirectionError::NonFinite(field)); }
-    if !(min..=max).contains(&value) {
-        return Err(InstructiveDirectionError::OutOfRange { field, value, min, max });
-    }
+    if !(min..=max).contains(&value) { return Err(InstructiveDirectionError::OutOfRange { field, value, min, max }); }
     Ok(())
 }
 
 fn validate_iri(iri: &str) -> Result<&str, InstructiveDirectionError> {
     let trimmed = iri.trim();
-    if trimmed.is_empty()
-        || !trimmed.contains(':')
-        || trimmed.chars().any(|c| {
-            c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`' | '\\')
-        })
-    {
+    if trimmed.is_empty() || !trimmed.contains(':') || trimmed.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`' | '\\')
+    }) {
         return Err(InstructiveDirectionError::InvalidIri(iri.to_string()));
     }
     Ok(trimmed)
 }
 
-fn escape_lit(s: &str) -> String { s.replace('\\', "\\\\").replace('"', "\\\"") }
+fn child_iri(base: &str, suffix: &str) -> String {
+    let b = base.trim_end_matches('#');
+    format!("{b}{}{suffix}", if b.contains('#') { '-' } else { '#' })
+}
+
+fn escape_lit(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t")
+}
 
 fn sanitize_frag(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect()

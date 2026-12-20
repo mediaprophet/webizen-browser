@@ -165,3 +165,51 @@ fn session_draft_guarded_proposal_and_legacy_task_json_enforce_disclosure() {
     assert!(reloaded.provenance.attested_solely_by_probabilistic_agent);
     assert_eq!(reloaded.provenance.proposed_maturity_tier, ProposalMaturityTier::M0);
 }
+
+#[test]
+fn epistemic_guard_hardening_catches_model_view_rrggbbaa_did_whitespace_and_odd_sig() {
+    // Legacy spatial copy variants trigger LegacySpatialCopy warnings.
+    let legacy_model = ["Export a ", "3D ", "Model"].concat();
+    let model_warnings = scan_v19_nomenclature_warnings(&legacy_model);
+    assert!(
+        model_warnings
+            .iter()
+            .any(|w| w.kind == NomenclatureWarningKind::LegacySpatialCopy)
+    );
+    let legacy_view = ["Open the ", "3D ", "View"].concat();
+    let view_warnings = scan_v19_nomenclature_warnings(&legacy_view);
+    assert!(
+        view_warnings
+            .iter()
+            .any(|w| w.kind == NomenclatureWarningKind::LegacySpatialCopy)
+    );
+
+    // 6-digit #RRGGBB and 8-digit #RRGGBBAA swatches are detected; 7- or 9-digit hex is not.
+    assert!(detects_legacy_hex_swatch("tint: #38bdf8;"));
+    assert!(detects_legacy_hex_swatch("tint: #38bdf8cc;"));
+    assert!(detects_legacy_hex_swatch("#AABBCCDD"));
+    assert!(!detects_legacy_hex_swatch("hash #1234567"));
+    assert!(!detects_legacy_hex_swatch("hash #123456789"));
+
+    // specialist_did rejects internal or leading whitespace in suffix.
+    let mut ws_did = valid_human_attestation();
+    ws_did.specialist_did = "did:qi:zNatural Person01".to_string();
+    assert!(matches!(
+        ws_did.validate(),
+        Err(EpistemicGuardError::InvalidHumanAttestation(_))
+    ));
+    let mut tab_did = valid_human_attestation();
+    tab_did.specialist_did = "did:qi:zNatural\tPerson01".to_string();
+    assert!(matches!(
+        tab_did.validate(),
+        Err(EpistemicGuardError::InvalidHumanAttestation(_))
+    ));
+
+    // qecp_signature_hex rejects odd-length hex strings (e.g., 65 chars).
+    let mut odd_sig = valid_human_attestation();
+    odd_sig.qecp_signature_hex = "a".repeat(65);
+    assert!(matches!(
+        odd_sig.validate(),
+        Err(EpistemicGuardError::InvalidHumanAttestation(_))
+    ));
+}

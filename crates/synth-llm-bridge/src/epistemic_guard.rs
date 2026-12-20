@@ -43,15 +43,20 @@ pub struct HumanSpecialistAttestation {
 impl HumanSpecialistAttestation {
     pub fn validate(&self) -> Result<(), EpistemicGuardError> {
         let did_suffix = self.specialist_did.strip_prefix("did:qi:").unwrap_or("");
-        if did_suffix.trim().is_empty() {
+        if did_suffix.is_empty() || did_suffix.chars().any(char::is_whitespace) {
             return Err(EpistemicGuardError::InvalidHumanAttestation(
-                "specialist_did must be a non-empty 'did:qi:' natural-person identifier".to_string(),
+                "specialist_did must be a non-empty 'did:qi:' natural-person identifier without whitespace"
+                    .to_string(),
             ));
         }
         let sig = self.qecp_signature_hex.trim();
-        if sig.len() < 64 || !sig.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if sig.len() < 64
+            || !sig.len().is_multiple_of(2)
+            || !sig.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return Err(EpistemicGuardError::InvalidHumanAttestation(
-                "qecp_signature_hex must contain at least 64 valid hex characters".to_string(),
+                "qecp_signature_hex must contain at least 64 even-length valid hex characters"
+                    .to_string(),
             ));
         }
         if self.attestation_scope.trim().is_empty() {
@@ -240,6 +245,16 @@ const UNCONDITIONAL_RULES: &[NomenclatureRule] = &[
         guidance: "Use 'Characterized Place' (Place-Synthesis) or 'Spatial Lens'.",
     },
     NomenclatureRule {
+        kind: NomenclatureWarningKind::LegacySpatialCopy,
+        parts: &["3d ", "model"],
+        guidance: "Use 'Characterized Form' (living biosphere) or 'Engineered Twin' (manufactured artifacts).",
+    },
+    NomenclatureRule {
+        kind: NomenclatureWarningKind::LegacySpatialCopy,
+        parts: &["3d ", "view"],
+        guidance: "Use 'Spatial Lens' or 'Characterized Place'.",
+    },
+    NomenclatureRule {
         kind: NomenclatureWarningKind::RetiredOntologyLabel,
         parts: &["living ", "world"],
         guidance: "Use 'Characterized Place' (STEP) or 'Chronicle' (HMC).",
@@ -360,14 +375,16 @@ fn contains_unprefixed_occurrence(haystack: &str, needle: &str, prefix: &str) ->
     false
 }
 
-/// Detects legacy `#RRGGBB` HEX color literals in generated material text.
+/// Detects legacy `#RRGGBB` and `#RRGGBBAA` HEX color literals in generated material text.
 pub fn detects_legacy_hex_swatch(text: &str) -> bool {
     let bytes = text.as_bytes();
     for i in 0..bytes.len() {
-        if bytes[i] == b'#' && i + 6 < bytes.len() {
-            let six_hex = bytes[i + 1..i + 7].iter().all(u8::is_ascii_hexdigit);
-            let boundary_after = i + 7 == bytes.len() || !bytes[i + 7].is_ascii_hexdigit();
-            if six_hex && boundary_after {
+        if bytes[i] == b'#' {
+            let hex_len = bytes[i + 1..]
+                .iter()
+                .take_while(|b| b.is_ascii_hexdigit())
+                .count();
+            if hex_len == 6 || hex_len == 8 {
                 return true;
             }
         }

@@ -220,3 +220,47 @@ fn legacy_place_manifold_json_deserializes_with_v19_serde_defaults() {
     assert!(reloaded.micro_lens_scale_range.covers_landscape_to_cellular_uplift());
     assert_eq!(reloaded.instances[0].entity_class, PlaceEntityClass::CharacterizedFormStemE);
 }
+
+#[test]
+fn publish_catches_biosphere_tags_at_any_index_and_yaml_escapes_special_chars() {
+    let mut place = starter_places().into_iter().next().unwrap();
+    place.name = "Cotter \"Bend\"\\Pavilion\nNorth\rWing".to_string();
+    place.region = "ACT\\Australia\n\"Commons\"".to_string();
+    let mut proj = PlaceManifoldProject::new(place);
+    proj.local_save_dir = Some(PathBuf::from("/tmp/mock-place-saved"));
+
+    let poiesis_asset = DiscoveredAsset {
+        slug: "pavilion-bench".to_string(),
+        display_name: "Pavilion Bench".to_string(),
+        repo_name: "poiesis".to_string(),
+        category: "Made-World Things & Places".to_string(),
+        directory: PathBuf::from("/tmp/poiesis/pavilion-bench"),
+        primary_artifact: Some(PathBuf::from("/tmp/poiesis/pavilion-bench/bench.10d")),
+        formats: vec![AssetFormat::Holo10d],
+        has_manifest_q42: true,
+        asset_uri: "qualia://assets/poiesis/pavilion-bench".to_string(),
+    };
+    proj.add_discovered_asset(&poiesis_asset);
+    assert_eq!(proj.instances[0].entity_class, PlaceEntityClass::EngineeredTwin);
+    assert!(validate_for_publish(&proj).passed);
+
+    // Living-biosphere tag at index 0 (not index 1) on an EngineeredTwin fails closed.
+    proj.instances[0].overrides.tags = vec!["biosphere".to_string(), "made-world".to_string()];
+    assert!(!validate_for_publish(&proj).passed);
+
+    // Living-biosphere tag at index 2 (not index 1) on an EngineeredTwin also fails closed.
+    proj.instances[0].overrides.tags = vec![
+        "poiesis".to_string(),
+        "made-world".to_string(),
+        "flora".to_string(),
+    ];
+    assert!(!validate_for_publish(&proj).passed);
+
+    // YAML manifest escapes backslash, quote, newline, and carriage return cleanly.
+    proj.instances[0].overrides.tags = vec!["poiesis".to_string(), "made-world".to_string()];
+    proj.instances[0].asset_uri = "qualia://assets/poiesis/bench\"1\\v2\nline".to_string();
+    let yaml = proj.render_q42_yaml_manifest();
+    assert!(yaml.contains(r#"name: "Cotter \"Bend\"\\Pavilion\nNorth\rWing""#));
+    assert!(yaml.contains(r#"region: "ACT\\Australia\n\"Commons\"""#));
+    assert!(yaml.contains(r#"aref: "qualia://assets/poiesis/bench\"1\\v2\nline""#));
+}

@@ -379,14 +379,14 @@ impl PlaceManifoldProject {
              constituency_mode: two-tier-aref-inst\n\
              instances:\n",
             self.entity_class.qdb_class_iri(),
-            self.publish_gate.hospitality_profile,
+            escape_yaml_quoted(&self.publish_gate.hospitality_profile),
             self.publish_gate.maturity_tier,
             self.publish_gate.license_attribution.free_for_natural_persons,
             self.publish_gate.license_attribution.perpetual_fees_prohibited,
-            self.place.place_uri,
-            self.place.slug,
-            self.place.name,
-            self.place.region,
+            escape_yaml_quoted(&self.place.place_uri),
+            escape_yaml_quoted(&self.place.slug),
+            escape_yaml_quoted(&self.place.name),
+            escape_yaml_quoted(&self.place.region),
             self.place.coordinate.latitude,
             self.place.coordinate.longitude,
             self.place.coordinate.elevation_m,
@@ -395,10 +395,10 @@ impl PlaceManifoldProject {
         for inst in &self.instances {
             out.push_str(&format!(
                 "  - id: \"{}\"\n    entity_class: \"{}\"\n    aref: \"{}\"\n    repo: \"{}\"\n    position: [{:.3}, {:.3}, {:.3}]\n",
-                inst.instance_id,
+                escape_yaml_quoted(&inst.instance_id),
                 inst.entity_class.qdb_class_iri(),
-                inst.asset_uri,
-                inst.source_repo,
+                escape_yaml_quoted(&inst.asset_uri),
+                escape_yaml_quoted(&inst.source_repo),
                 inst.transform.position[0],
                 inst.transform.position[1],
                 inst.transform.position[2],
@@ -406,6 +406,13 @@ impl PlaceManifoldProject {
         }
         out
     }
+}
+
+fn escape_yaml_quoted(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 /// Starter places users can select immediately or replace with any custom lat/lon place search.

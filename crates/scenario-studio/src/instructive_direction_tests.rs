@@ -247,3 +247,39 @@ fn scenario_graph_compiles_v19_directions_and_deserializes_legacy_json() {
         }
     );
 }
+
+#[test]
+fn n3_iris_preserve_rfc3986_single_fragment_and_escape_control_chars() {
+    let dir = sample_direction("gust-01", DirectionEnvelopeMode::Aura, 0.0);
+    let cohort = sample_cohort(7);
+
+    // Base URI without '#' gets '#direction-' / '#cohort-'.
+    let dir_plain = dir.to_v19_n3("qualia://places/cotter-bend").unwrap();
+    assert!(dir_plain.starts_with("<qualia://places/cotter-bend#direction-gust-01>"));
+    let cohort_plain = cohort.to_v19_n3("qualia://places/cotter-bend").unwrap();
+    assert!(cohort_plain.starts_with("<qualia://places/cotter-bend#cohort-7>"));
+
+    // Base URI with existing '#scenario-wind' appends '-direction-' / '-cohort-' (never double '#').
+    let dir_frag = dir.to_v19_n3("qualia://places/cotter-bend#scenario-wind").unwrap();
+    assert!(dir_frag.starts_with("<qualia://places/cotter-bend#scenario-wind-direction-gust-01>"));
+    let cohort_frag = cohort.to_v19_n3("qualia://places/cotter-bend#scenario-wind").unwrap();
+    assert!(cohort_frag.starts_with("<qualia://places/cotter-bend#scenario-wind-cohort-7>"));
+
+    // Full compile_to_n3 emits zero double-# IRIs and escapes \n, \r, \t in literals.
+    let mut graph = starter_civics_scenario("qualia://places/cotter-bend#precinct");
+    graph.title = "Line1\nLine2\r\t\"Quoted\"".to_string();
+    graph.maturity_header.hospitality_profile = "serene-hospitality-default\n\r\t\"tag\"".to_string();
+    graph.upsert_cohort_target(cohort);
+    graph.upsert_instructive_direction(dir);
+    let n3 = compile_to_n3(&graph);
+    for token in n3.split_whitespace() {
+        if token.starts_with('<') && token.ends_with('>') {
+            assert!(
+                token.matches('#').count() <= 1,
+                "RFC 3986 violation (multiple '#' in IRI): {token}"
+            );
+        }
+    }
+    assert!(n3.contains(r#"qualia:title "Line1\nLine2\r\t\"Quoted\"""#));
+    assert!(n3.contains(r#"webizen:hospitalityProfile "serene-hospitality-default\n\r\t\"tag\"""#));
+}

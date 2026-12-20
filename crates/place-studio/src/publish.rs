@@ -92,10 +92,10 @@ pub fn validate_for_publish(project: &PlaceManifoldProject) -> PublishValidation
     }
 
     for inst in &project.instances {
-        let category = inst.overrides.tags.get(1).map(String::as_str).unwrap_or("");
+        let tags_joined = inst.overrides.tags.join(" ");
         if let Err(err) = inst
             .entity_class
-            .validate_against_source(&inst.source_repo, category)
+            .validate_against_source(&inst.source_repo, &tags_joined)
         {
             blockers.push(format!("{}: {err}", inst.instance_id));
         }

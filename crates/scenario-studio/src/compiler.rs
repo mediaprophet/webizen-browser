@@ -81,11 +81,9 @@ pub fn compile_to_vibescript(graph: &ScenarioGraph) -> String {
 /// dialogue graph, v1.9 maturity/hospitality header, cohorts, and instructive directions
 /// for QualiaDB `.q42` ingestion.
 pub fn compile_to_n3(graph: &ScenarioGraph) -> String {
-    let scenario_uri = format!(
-        "{}#scenario-{}",
-        graph.place_uri.trim_end_matches('#'),
-        sanitize_id(&graph.scenario_id)
-    );
+    let place_base = graph.place_uri.trim_end_matches('#');
+    let sep = if place_base.contains('#') { '-' } else { '#' };
+    let scenario_uri = format!("{place_base}{sep}scenario-{}", sanitize_id(&graph.scenario_id));
     let mut out = format!(
         "@prefix qualia: <qualia://ontology/scenario#> .\n\
          @prefix place: <{}> .\n\
@@ -151,7 +149,11 @@ pub fn compile_to_n3(graph: &ScenarioGraph) -> String {
 }
 
 fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
 }
 
 fn sanitize_id(s: &str) -> String {
